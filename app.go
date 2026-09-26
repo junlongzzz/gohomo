@@ -99,7 +99,7 @@ func initAppConfig() {
 	// 设置通知展示程序名称
 	beeep.AppName = AppName
 
-	appConfigPath = filepath.Join(workDir, "gohomo.yaml")
+	appConfigPath = filepath.Join(dataDir, "gohomo.yaml")
 	if !isFileExist(appConfigPath) {
 		// 不存在则写入一份默认配置作为模板，方便用户照着改
 		if err := writeAppConfig(appConfigPath, defaultAppConfig()); err != nil {

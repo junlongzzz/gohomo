@@ -23,15 +23,13 @@ msg:
       Name: {{.Name}}
       Description: {{.Description}}
       Version: {{.Version}}
-      Build Hash: {{.BuildHash}}
-      Build Go Version: {{.GoVersion}}
+      Core Version: {{.CoreVersion}}
       ---
       Work Directory: {{.WorkDir}}
-      Log Directory: {{.LogDir}}
-      Config Path: {{.ConfigPath}}
-      Core Directory: {{.CoreDir}}
-      Core Path: {{.CorePath}}
-      Core Version: {{.CoreVersion}}
+      Data Directory: {{.DataDir}}
+      ---
+      Build Hash: {{.BuildHash}}
+      Build Go Version: {{.GoVersion}}
 # 托盘
 tray:
   start_message: "Ready in the system tray"

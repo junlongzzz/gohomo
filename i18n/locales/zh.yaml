@@ -23,15 +23,13 @@ msg:
       名称: {{.Name}}
       描述: {{.Description}}
       版本: {{.Version}}
-      编译哈希: {{.BuildHash}}
-      编译 Go 版本: {{.GoVersion}}
+      核心版本: {{.CoreVersion}}
       ---
       工作目录: {{.WorkDir}}
-      日志目录: {{.LogDir}}
-      配置路径: {{.ConfigPath}}
-      核心目录: {{.CoreDir}}
-      核心路径: {{.CorePath}}
-      核心版本: {{.CoreVersion}}
+      数据目录: {{.DataDir}}
+      ---
+      编译哈希: {{.BuildHash}}
+      编译 Go 版本: {{.GoVersion}}
 # 托盘
 tray:
   start_message: "已在系统托盘中就绪"

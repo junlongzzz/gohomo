@@ -15,6 +15,8 @@ tasks:
     desc: Generate windows build resource
     deps:
       - install-winres
+    # --arch 不可省略：go-winres 默认只生成 386 + amd64，会漏掉 arm64，
+    # 导致 release 工作流的 arm64 构建缺失图标/版本信息。
     cmd: go-winres make --arch amd64,arm64
   build:
     desc: Build executable files

@@ -18,7 +18,8 @@ var (
 	build   string // 编译时的git提交哈希
 	version string // 程序版本
 
-	workDir string // 工作目录
+	workDir string // 工作目录(程序所在目录)
+	dataDir string // 数据目录(所有用户数据集中于此,便于便携迁移)
 	logDir  string // 日志目录
 
 	I *i18n.I18n // i18n
@@ -45,8 +46,13 @@ func main() {
 		fatal("Failed to get executable path:", err)
 	}
 	workDir = filepath.Dir(executable)
+	// 所有用户数据集中到 exe 同级的 data 目录,程序本体留在根目录,便于升级替换时不丢数据
+	dataDir = filepath.Join(workDir, "data")
+	// 把旧版本散落在 workDir 根目录的数据一次性迁移到 data 目录(幂等)
+	// 在日志初始化前执行,迁移日志暂存,待日志就绪后输出
+	migrateLogs := migrateLegacyData()
 
-	logDir = filepath.Join(workDir, "logs")
+	logDir = filepath.Join(dataDir, "logs")
 	if !isFileExist(logDir) {
 		// 日志目录不存在则自动创建
 		if err = os.MkdirAll(logDir, 0755); err != nil {
@@ -65,6 +71,10 @@ func main() {
 	// 将日志输出重定向到文件
 	log.SetOutput(logFile)
 
+	// 会话分隔行:日志文件以 O_APPEND 追加写入,同一天多次启动会累积在同一个文件里,
+	// 用一行装饰分隔标记本次启动的起点,便于区分是哪一次启动产生的日志
+	log.Println(strings.Repeat("-", 30))
+
 	defer func() {
 		// 捕获panic
 		if r := recover(); r != nil {
@@ -77,6 +87,10 @@ func main() {
 
 	log.Printf("Version: %s (%s)\n", version, build)
 	log.Println("Work directory:", workDir)
+	log.Println("Data directory:", dataDir)
+	for _, l := range migrateLogs {
+		log.Println(l)
+	}
 
 	// 初始化应用配置
 	initAppConfig()
@@ -175,4 +189,91 @@ func delOutdatedLogs(age time.Duration) {
 		}
 		return nil
 	})
+}
+
+// migrateMarkerName 迁移完成标记,位于 data 目录内。存在即表示旧数据迁移已成功执行过。
+const migrateMarkerName = ".migrate-done"
+
+// migrateLegacyData 把旧版本散落在 exe 同级目录的数据一次性迁移到 data 目录。
+// 幂等性以 data/.migrate-done 标记文件为准,仅在本次迁移全部成功后写入;
+// 全新安装(无任何旧数据)时写入标记并跳过。仅移动数据文件,绝不触碰 gohomo.exe 本体。
+// 返回迁移日志,由调用方在日志初始化后输出(本函数在日志初始化前执行)。
+func migrateLegacyData() []string {
+	markerPath := filepath.Join(dataDir, migrateMarkerName)
+
+	// 幂等锚点:标记文件存在说明迁移已成功执行过,直接跳过。
+	// 此处必须用标记文件而非 isFileExist(dataDir) 判断——日志目录(见 main)与 Scoop 的
+	// persist 目录都可能先于迁移创建 data 目录,用目录存在性判断会把这类情况误判成
+	// "已迁移"而整体跳过,导致旧配置永久滞留原地、核心以空配置启动并静默重建。
+	if isFileExist(markerPath) {
+		return nil
+	}
+
+	// 收集 workDir 根目录下需要迁移的旧数据项
+	type moveItem struct{ src, dst string }
+	var items []moveItem
+	add := func(name string) {
+		src := filepath.Join(workDir, name)
+		if isFileExist(src) {
+			items = append(items, moveItem{src, filepath.Join(dataDir, name)})
+		}
+	}
+	add("gohomo.yaml")
+	add("config.yaml")
+	add("config.yml")
+	add("logs")
+	add("core")
+	add("meta-backup")
+
+	// mihomo*.exe:在 workDir 根目录查找(跳过子目录,与启动时的查找逻辑一致)
+	for _, p := range findCoreExes(workDir) {
+		items = append(items, moveItem{p, filepath.Join(dataDir, filepath.Base(p))})
+	}
+
+	var logs []string
+
+	// data 目录已存在却仍有旧数据散落在 exe 同级,属于布局混杂或上次迁移不完整。
+	// 明确告警:此时同名目标不会被覆盖,冲突项会逐个失败,绝不静默吞掉这种情况。
+	if len(items) > 0 && isFileExist(dataDir) {
+		logs = append(logs, fmt.Sprintf(
+			"%s already exists but legacy data is still beside the executable; conflicting files will not be moved",
+			dataDir))
+	}
+
+	if err := os.MkdirAll(dataDir, 0755); err != nil {
+		// 目录都建不出来,不写标记,留待下次启动重试
+		return append(logs, fmt.Sprintf("Failed to create data directory: %v", err))
+	}
+
+	if len(items) == 0 {
+		logs = append(logs, "No legacy data to migrate")
+	} else {
+		logs = append(logs, fmt.Sprintf("Migrating %d legacy item(s) into %s", len(items), dataDir))
+	}
+
+	failed := false
+	for _, it := range items {
+		// 目标已存在时绝不能继续:Rename 在 Windows 上底层是 MoveFileEx +
+		// MOVEFILE_REPLACE_EXISTING,会直接覆盖同名文件。若 data 目录里已有用户
+		// 正在用的配置,覆盖就等于用旧数据顶掉新数据,属于静默数据丢失。
+		// 因此这里跳过并告警,把"哪份为准"交给用户决定。
+		if isFileExist(it.dst) {
+			failed = true
+			logs = append(logs, fmt.Sprintf("Skip %s: destination %s already exists", it.src, it.dst))
+			continue
+		}
+		// 同盘 Rename 为原子移动,零拷贝
+		if err := os.Rename(it.src, it.dst); err != nil {
+			failed = true
+			logs = append(logs, fmt.Sprintf("Failed to migrate %s: %v", it.src, err))
+		}
+	}
+
+	// 仅在所有项都成功迁移时落标记;有冲突或失败则不落,让下次启动继续提醒
+	if !failed {
+		if err := os.WriteFile(markerPath, nil, 0644); err != nil {
+			logs = append(logs, fmt.Sprintf("Failed to write migration marker: %v", err))
+		}
+	}
+	return logs
 }

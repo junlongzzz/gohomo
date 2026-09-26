@@ -208,14 +208,11 @@ func onReady() {
 			"Name":        AppName,
 			"Description": "Wrapper for Mihomo written in Golang.",
 			"Version":     version,
+			"CoreVersion": getCoreVersion(),
+			"WorkDir":     workDir,
+			"DataDir":     dataDir,
 			"BuildHash":   build,
 			"GoVersion":   runtime.Version(),
-			"WorkDir":     workDir,
-			"LogDir":      logDir,
-			"ConfigPath":  coreConfigPath,
-			"CoreDir":     coreDir,
-			"CorePath":    corePath,
-			"CoreVersion": getCoreVersion(),
 		})
 		go messageBoxAlert(AppName, about)
 	})

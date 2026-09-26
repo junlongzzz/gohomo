@@ -76,12 +76,19 @@ jobs:
       - name: Generate version.txt
         run: echo -n "${{ needs.build.outputs.COMMIT_TAG }}" > bin/version.txt
 
+      - name: Generate checksums
+        run: |
+          cd bin
+          find . -name '*.zip' -exec sha256sum {} + | awk '{n=split($2,a,"/"); print $1"  "a[n]}' > sha256sums.txt
+          cat sha256sums.txt
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           files: |
             bin/**/*.zip
             bin/version.txt
+            bin/sha256sums.txt
           draft: false
           prerelease: false
           make_latest: true

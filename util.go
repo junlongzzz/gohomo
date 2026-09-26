@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 	"unsafe"
@@ -164,6 +165,32 @@ func isFileExist(path string) bool {
 	// 仅当能成功 stat 时才视为存在；权限等错误不再误判为存在而走错分支
 	_, err := os.Stat(path)
 	return err == nil
+}
+
+// findCoreExes 在 dir 根目录(跳过子目录)查找所有 mihomo*.exe,返回完整路径列表。
+// 只返回文件:名为 mihomo*.exe 的目录(含 dir 自身)一律排除,避免调用方把目录当成核心移动。
+// 供数据迁移(迁走全部)与核心初始化(取第一个)共用。
+func findCoreExes(dir string) []string {
+	var paths []string
+	_ = filepath.WalkDir(dir, func(path string, info os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if info.IsDir() {
+			if path != dir {
+				// 不进入子目录
+				return filepath.SkipDir
+			}
+			// dir 自身:可能是 workDir 恰好名为 mihomo* 的情况,不能当核心
+			return nil
+		}
+		name := strings.ToLower(info.Name())
+		if strings.HasPrefix(name, strings.ToLower(CoreShowName)) && strings.HasSuffix(name, ".exe") {
+			paths = append(paths, path)
+		}
+		return nil
+	})
+	return paths
 }
 
 // 用系统默认关联程序打开 URL / 文件 / 目录

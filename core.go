@@ -65,7 +65,7 @@ var (
 
 // 初始化core
 func initCore() {
-	coreDir = filepath.Join(workDir, "core")
+	coreDir = filepath.Join(dataDir, "core")
 	if !isFileExist(coreDir) {
 		// core目录不存在则自动创建
 		if err := os.MkdirAll(coreDir, 0755); err != nil {
@@ -73,23 +73,11 @@ func initCore() {
 		}
 	}
 
-	// 查找工作目录下是否存在文件名以 mihomo 开头，以 .exe 结尾的文件
-	_ = filepath.WalkDir(workDir, func(path string, info os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if info.IsDir() && path != workDir {
-			// 跳过子目录
-			return filepath.SkipDir
-		}
-		name := strings.ToLower(info.Name())
-		if strings.HasPrefix(name, strings.ToLower(CoreShowName)) && strings.HasSuffix(name, ".exe") {
-			corePath = path
-			log.Println("Found core:", corePath)
-			return filepath.SkipAll
-		}
-		return nil
-	})
+	// 查找数据目录下是否存在文件名以 mihomo 开头，以 .exe 结尾的文件
+	if paths := findCoreExes(dataDir); len(paths) > 0 {
+		corePath = paths[0]
+		log.Println("Found core:", corePath)
+	}
 	if corePath == "" {
 		if messageBoxConfirm(AppName, I.TranSys("msg.error.core.confirm_download", nil)) {
 			_ = shellOpen(fmt.Sprintf("%s/releases/latest", CoreGitHubRepo))
@@ -97,7 +85,7 @@ func initCore() {
 			releaseSingleInstanceLock()
 			os.Exit(0)
 		}
-		fatal(I.TranSys("msg.error.core.not_found", map[string]any{"Dir": workDir}))
+		fatal(I.TranSys("msg.error.core.not_found", map[string]any{"Dir": dataDir}))
 	} else {
 		// 获取core文件名
 		coreName = filepath.Base(corePath)
@@ -107,8 +95,8 @@ func initCore() {
 	coreRunConfigPath = filepath.Join(coreDir, "config.auto-gen")
 	// 配置文件搜索路径
 	var configSearchPaths = []string{
-		filepath.Join(workDir, "config.yaml"),
-		filepath.Join(workDir, "config.yml"),
+		filepath.Join(dataDir, "config.yaml"),
+		filepath.Join(dataDir, "config.yml"),
 		filepath.Join(coreDir, "config.yaml"),
 		filepath.Join(coreDir, "config.yml"),
 	}
@@ -125,7 +113,7 @@ func initCore() {
 		if err := os.WriteFile(coreConfigPath, []byte(`mixed-port: 7890`), 0644); err != nil {
 			// 创建初始配置失败时直接抛错提示
 			fatal(I.TranSys("msg.error.core.config.not_found", map[string]any{
-				"Dir1": workDir,
+				"Dir1": dataDir,
 				"Dir2": coreDir,
 			}))
 		}
