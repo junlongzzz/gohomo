@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/junlongzzz/gohomo/i18n"
@@ -27,6 +28,10 @@ var (
 	logFilePath    string         // 当前正在写入的日志文件路径，防止被清理
 	lockFilePath   string         // 单实例锁文件路径
 	lockFileHandle windows.Handle // 锁文件句柄
+
+	// appExiting 标记程序正在退出。退出时的清理（fatal/onExit）不持锁，
+	// 后台的订阅刷新据此提前放弃，避免与清理路径交错操作同一个核心进程
+	appExiting atomic.Bool
 )
 
 func main() {
@@ -94,8 +99,17 @@ func main() {
 
 	// 初始化应用配置
 	initAppConfig()
+	// 确定核心程序与配置文件路径（订阅需要在此之前决定配置来源）
+	initCorePaths()
+	// 决定核心配置来源；返回值表示核心就绪后是否还需刷新一次订阅
+	refreshAfterCoreStart := initSubscription()
 	// 初始化核心
 	initCore()
+	// 核心已就绪（含端口），此时发起订阅刷新才不会再撞上"代理指向未监听的端口"。
+	// 自动刷新不弹错误框：订阅源不可用不该每次启动都打扰用户，失败仅记日志
+	if refreshAfterCoreStart {
+		go refreshSubscription(false)
+	}
 	// 系统托盘
 	initSystray()
 }
@@ -103,10 +117,12 @@ func main() {
 // 发生错误退出程序时的提示，避免无法看到错误消息
 func fatal(v ...any) {
 	log.Println(v...)
+	// 置位后等待在途的订阅刷新让路，再开始清理，避免两条路径交错操作同一个核心进程
+	appExiting.Store(true)
 	if lockFileHandle != 0 {
-		// 文件锁已经初始化表示程序已正常运行，退出需要清理
-		unsetCoreProxy()
-		stopCore()
+		// 文件锁已经初始化表示程序已正常运行，退出需要清理。
+		// 经 coreMutex 与在途的 restartCore 串行，避免刚停掉的核心又被拉起
+		shutdownCore()
 	}
 	releaseSingleInstanceLock()
 	messageBoxAlert(AppName, fmt.Sprintln(v...))

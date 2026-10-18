@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -31,10 +32,21 @@ type CoreConfig struct {
 	ApiEnabled      bool   // 是否启用外部控制api
 	ExternalUiAddr  string // 外部ui地址
 	OfficialUiAddr  string // 官方ui地址
-	YACDUiAddr      string // Yet Another Clash Dashboard ui地址
+	YACDUiAddr      string // YACD 面板地址（该项目自身名为 "Yet Another Clash Dashboard"）
 	ZashBoardUiAddr string // zashboard ui地址
 	HttpProxyPort   int    // http代理端口
+	AllowLan        bool   // allow-lan：决定 bind-address 是否真的参与监听
+	BindAddress     string // 配置里的 bind-address，端口就绪探测要据此选地址
 }
+
+const (
+	// coreStartGracePeriod 无法探测端口时（TUN 模式）判定启动成功的等待时长
+	coreStartGracePeriod = 500 * time.Millisecond
+	// coreReadyTimeout 等待核心 http 端口就绪的上限
+	coreReadyTimeout = 10 * time.Second
+	// coreReadyPollInterval 端口就绪的轮询间隔
+	coreReadyPollInterval = 100 * time.Millisecond
+)
 
 // coreVersionCache 核心版本缓存。
 // 用 mtime+size 双重比对探测核心文件是否被替换；自带 mu 防止并发场景下重复 fork。
@@ -61,10 +73,17 @@ var (
 	coreVersion   coreVersionCache // 核心版本缓存（含自身互斥锁）
 
 	proxyEnvVars = []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} // 代理环境变量
+
+	// programProxy 本程序自己设置的代理地址（未设置时为 nil），每次请求时现读。
+	// 不能依赖 http.ProxyFromEnvironment：它在首次调用后就把环境变量缓存进 envProxyOnce，
+	// 之后再 Setenv/Unsetenv 都不生效，system → tun 切走时请求仍会打向已停的 Core 端口
+	programProxy atomic.Pointer[string]
 )
 
-// 初始化core
-func initCore() {
+// initCorePaths 在核心初始化之前确定核心程序、工作目录与配置文件路径。
+// 拆出此步骤是为了让订阅功能能在 initCore 之前拿到 coreDir/coreConfigPath，
+// 从而在核心启动前就决定好配置来源（订阅产物 or 手工 config.yaml）
+func initCorePaths() {
 	coreDir = filepath.Join(dataDir, "core")
 	if !isFileExist(coreDir) {
 		// core目录不存在则自动创建
@@ -93,34 +112,71 @@ func initCore() {
 
 	// 运行配置文件路径
 	coreRunConfigPath = filepath.Join(coreDir, "config.auto-gen")
-	// 配置文件搜索路径
-	var configSearchPaths = []string{
-		filepath.Join(dataDir, "config.yaml"),
-		filepath.Join(dataDir, "config.yml"),
-		filepath.Join(coreDir, "config.yaml"),
-		filepath.Join(coreDir, "config.yml"),
-	}
-	for _, path := range configSearchPaths {
-		if isFileExist(path) {
-			coreConfigPath = path
-			break
-		}
-	}
-	if !isFileExist(coreConfigPath) {
-		// 没有核心配置时，创建一个最小化的初始配置
-		log.Println("Can't find core config, create a initial config file")
-		coreConfigPath = configSearchPaths[0]
-		if err := os.WriteFile(coreConfigPath, []byte(`mixed-port: 7890`), 0644); err != nil {
-			// 创建初始配置失败时直接抛错提示
-			fatal(I.TranSys("msg.error.core.config.not_found", map[string]any{
-				"Dir1": dataDir,
-				"Dir2": coreDir,
-			}))
-		}
-	}
 
 	// 初始化配置对象
 	coreConfig.Store(&CoreConfig{})
+
+	// 只定位，不创建：创建兜底配置必须晚于订阅拉取，
+	// 否则 initSubscription 会把刚生成的兜底文件误判为"已有可用配置"而跳过同步拉取
+	resolveCoreConfigPath()
+}
+
+// coreConfigSearchPaths 核心配置文件搜索路径，首选订阅产物的落盘位置
+func coreConfigSearchPaths() []string {
+	return []string{
+		filepath.Join(dataDir, coreConfigFileName),
+		filepath.Join(dataDir, "config.yml"),
+		filepath.Join(coreDir, coreConfigFileName),
+		filepath.Join(coreDir, "config.yml"),
+	}
+}
+
+// resolveCoreConfigPath 定位核心配置文件，返回是否找到。
+// 供 initCorePaths 与订阅更新后复用：订阅会写入 data/config.yaml，
+// 若此前定位到的是 core/config.yaml 兜底文件，需要重新定位才能让订阅生效。
+// 只定位不创建，已有文件一律原地保留，不删除用户数据
+func resolveCoreConfigPath() bool {
+	for _, path := range coreConfigSearchPaths() {
+		if isFileExist(path) {
+			coreConfigPath = path
+			return true
+		}
+	}
+	coreConfigPath = ""
+	return false
+}
+
+// currentCoreConfigPath 读取当前生效的核心配置文件路径。
+// resolveCoreConfigPath 会在订阅刷新时（持 appConfigMutex）改写该值，
+// 托盘等无锁场景必须经由本函数读取，否则与写入构成数据竞争
+func currentCoreConfigPath() string {
+	appConfigMutex.Lock()
+	defer appConfigMutex.Unlock()
+	return coreConfigPath
+}
+
+// ensureCoreConfigPath 确保存在可用的核心配置文件；都没有时创建最小初始配置。
+// 订阅产物会先落盘，因此启用订阅时这里通常不会真的创建文件
+func ensureCoreConfigPath() {
+	if resolveCoreConfigPath() {
+		return
+	}
+
+	log.Println("Can't find core config, create a initial config file")
+	coreConfigPath = coreConfigSearchPaths()[0]
+	if err := os.WriteFile(coreConfigPath, []byte(`mixed-port: 7890`), 0644); err != nil {
+		// 创建初始配置失败时直接抛错提示
+		fatal(I.TranSys("msg.error.core.config.not_found", map[string]any{
+			"Dir1": dataDir,
+			"Dir2": coreDir,
+		}))
+	}
+}
+
+// initCore 加载核心配置并启动核心进程
+func initCore() {
+	// 订阅产物或手工配置此时都应已就位，兜底创建必须在此刻之前完成
+	ensureCoreConfigPath()
 
 	// 加载核心配置
 	if err := loadCoreConfig(); err != nil {
@@ -140,6 +196,58 @@ func initCore() {
 	}
 }
 
+// buildCoreConfig 把原始核心配置与应用配置合并成最终配置，并校验其可用性。
+// 只做纯计算，不读盘、不写盘、不取锁：订阅落盘前要先跑一遍同样的校验，
+// 避免把一份"能解析但不能用"的配置写进 data/config.yaml 后就没法启动。
+// 刻意不检查管理员权限——那是运行环境的属性，不是配置内容的问题，
+// 由 loadCoreConfig 在真正启动前判断
+func buildCoreConfig(baseConfig map[string]any, tempAppConfig *AppConfig) (map[string]any, *CoreConfig, error) {
+	mergedConfig := deepMerge(baseConfig, tempAppConfig.CoreOverride)
+	// 覆写运行模式
+	mergedConfig["mode"] = tempAppConfig.CoreRunMode
+	// 覆写tun配置
+	tun, ok := mergedConfig["tun"].(map[string]any)
+	if !ok {
+		// 不存在 or 类型不对 → 新建
+		tun = make(map[string]any)
+	}
+	// 设置是否启用tun
+	tunEnabled := tempAppConfig.ProxyMode == ProxyModeTun
+	tun["enable"] = tunEnabled
+	mergedConfig["tun"] = tun
+
+	tempConfig := &CoreConfig{}
+
+	if mixedPort := cast.ToInt(mergedConfig["mixed-port"]); mixedPort != 0 {
+		tempConfig.MixedPort = mixedPort
+		tempConfig.HttpProxyPort = mixedPort
+	} else if port := cast.ToInt(mergedConfig["port"]); port != 0 {
+		tempConfig.Port = port
+		tempConfig.HttpProxyPort = port
+	}
+	// TUN 模式不依赖 http/mixed 代理端口；仅在需要 http 代理（system/close）时缺端口才视为错误
+	if tempConfig.HttpProxyPort == 0 && !tunEnabled {
+		return nil, nil, errors.New(I.TranSys("msg.error.core.config.missing_port", nil))
+	}
+
+	tempConfig.AllowLan = cast.ToBool(mergedConfig["allow-lan"])
+	tempConfig.BindAddress = cast.ToString(mergedConfig["bind-address"])
+	tempConfig.ExternalController = cast.ToString(mergedConfig["external-controller"])
+	return mergedConfig, tempConfig, nil
+}
+
+// validateCoreConfigContent 用运行时同一套规则校验一份尚未落盘的核心配置。
+// 订阅内容通过校验才允许覆盖 data/config.yaml，否则一份缺 mixed-port 的配置
+// 会顶掉用户原本能用的文件，下次启动直接 fatal 且没有托盘可救
+func validateCoreConfigContent(content []byte) error {
+	parsed := make(map[string]any)
+	if err := yaml.Unmarshal(content, &parsed); err != nil {
+		return errors.New(I.TranSys("msg.subscription.invalid_file", nil))
+	}
+	_, _, err := buildCoreConfig(parsed, getAppConfig())
+	return err
+}
+
 // 加载配置文件
 func loadCoreConfig() error {
 	coreMutex.Lock()
@@ -157,43 +265,15 @@ func loadCoreConfig() error {
 		return errors.New(I.TranSys("msg.error.core.config.read_failed", map[string]any{"Error": err}))
 	}
 
-	// 开始合并应用配置的覆写配置
-	tempAppConfig := getAppConfig()
-	mergedConfig := deepMerge(baseConfig, tempAppConfig.CoreOverride)
-	// 覆写运行模式
-	mergedConfig["mode"] = tempAppConfig.CoreRunMode
-	// 覆写tun配置
-	tun, ok := mergedConfig["tun"].(map[string]any)
-	if !ok {
-		// 不存在 or 类型不对 → 新建
-		tun = make(map[string]any)
+	mergedConfig, tempConfig, err := buildCoreConfig(baseConfig, getAppConfig())
+	if err != nil {
+		return err
 	}
-	// 设置是否启用tun
-	tunEnabled := tempAppConfig.ProxyMode == ProxyModeTun
-	tun["enable"] = tunEnabled
-	mergedConfig["tun"] = tun
-
-	if tunEnabled && !isRunAsAdmin() {
-		// 启用tun时判断是否有管理员权限，否则核心无法创建tun网卡
+	// TUN 需要核心创建虚拟网卡，没有管理员权限起不来。
+	// 这项检查留在运行时而非 buildCoreConfig：订阅落盘前的校验只看内容本身
+	if getAppConfig().ProxyMode == ProxyModeTun && !isRunAsAdmin() {
 		return errors.New(I.TranSys("msg.error.core.config.tun_without_admin", nil))
 	}
-
-	// 读取配置到临时配置对象
-	tempConfig := &CoreConfig{}
-
-	if mixedPort := cast.ToInt(mergedConfig["mixed-port"]); mixedPort != 0 {
-		tempConfig.MixedPort = mixedPort
-		tempConfig.HttpProxyPort = mixedPort
-	} else if port := cast.ToInt(mergedConfig["port"]); port != 0 {
-		tempConfig.Port = port
-		tempConfig.HttpProxyPort = port
-	}
-	// TUN 模式不依赖 http/mixed 代理端口；仅在需要 http 代理（system/close）时缺端口才视为错误
-	if tempConfig.HttpProxyPort == 0 && !tunEnabled {
-		return errors.New(I.TranSys("msg.error.core.config.missing_port", nil))
-	}
-
-	tempConfig.ExternalController = cast.ToString(mergedConfig["external-controller"])
 	tempConfig.Secret = cast.ToString(mergedConfig["secret"])
 	tempConfig.ExternalUi = cast.ToString(mergedConfig["external-ui"])
 	tempConfig.ExternalUiName = cast.ToString(mergedConfig["external-ui-name"])
@@ -227,7 +307,7 @@ func loadCoreConfig() error {
 		// 官方面板地址
 		tempConfig.OfficialUiAddr = fmt.Sprintf("https://metacubex.github.io/metacubexd/#/setup?http=true&hostname=%s&port=%s&secret=%s",
 			escapedHost, escapedPort, escapedSecret)
-		// Yet Another Clash Dashboard
+		// YACD 面板
 		tempConfig.YACDUiAddr = fmt.Sprintf("https://yacd.metacubex.one/?hostname=%s&port=%s&secret=%s",
 			escapedHost, escapedPort, escapedSecret)
 		// zashboard
@@ -256,6 +336,12 @@ func loadCoreConfig() error {
 
 // startCore 启动核心进程
 func startCore() bool {
+	// 兜底：restartCore 的检查与真正 spawn 之间隔着一次完整的 stopCore（可能耗时数秒），
+	// 这段窗口里用户完全可能点了退出。此处再确认一次，避免为正在退出的程序拉起新进程
+	if appExiting.Load() {
+		log.Println("Application is exiting, skip starting core")
+		return false
+	}
 	if isCoreRunning() {
 		log.Println("Core is already running")
 		return true
@@ -282,14 +368,139 @@ func startCore() bool {
 		coreActivePid.CompareAndSwap(pid, 0)
 		exited <- err
 	}()
-	select {
-	case err := <-exited:
-		log.Println("Core exited during startup:", err)
+	if !waitCoreReady(pid, exited) {
 		return false
-	case <-time.After(500 * time.Millisecond):
-		log.Println("Core started, pid:", pid)
+	}
+	log.Println("Core started, pid:", pid)
+	return true
+}
+
+// coreProcessGone 判断核心进程是否确已消失。
+// 先非阻塞读一次 exited，再用 PID 存活探测兜底：非阻塞 select 可能抢在等待
+// goroutine 发送之前跑完 default 分支，只看 channel 会把刚崩溃的核心判成"还活着"
+func coreProcessGone(pid int32, exited <-chan error) bool {
+	select {
+	case <-exited:
+		return true
+	default:
+	}
+	if coreActivePid.Load() == 0 {
 		return true
 	}
+	return pid > 0 && !isPidAlive(pid)
+}
+
+// waitCoreReady 等待核心真正可用后返回。
+//
+// 进程活着不等于服务可用：mihomo 先读配置，在 ApplyConfig 里才创建监听器。
+// 而此刻系统代理环境变量已指向该端口（setCoreProxy），过早发起的请求会被拒，
+// 订阅的启动后台刷新正是撞在这上面。TUN 模式下核心不监听 http 端口，无从探测，退回固定等待。
+//
+// 端口始终未就绪但进程仍活着时返回 true 而非 false：核心进程确实活着，判失败会让 initCore
+// 走 fatal 把正常运行的核心杀掉，那比"订阅拉取失败一次"严重得多。进程确已消失则是另一回事，
+// 按失败返回，避免把一个已崩溃的核心报成启动成功
+func waitCoreReady(pid int32, exited <-chan error) bool {
+	port := getCoreConfig().HttpProxyPort
+	if port <= 0 {
+		select {
+		case err := <-exited:
+			log.Println("Core exited during startup:", err)
+			return false
+		case <-time.After(coreStartGracePeriod):
+		}
+		if coreProcessGone(pid, exited) {
+			log.Println("Core is gone before startup grace period ended")
+			return false
+		}
+		return true
+	}
+
+	// 探测地址要跟随 bind-address，但**仅在 allow-lan 开启时**：mihomo 的 genAddr 在
+	// allow-lan 为 false 时无条件返回 127.0.0.1:port，bind-address 整个被忽略。
+	// 若这里不判断，一份"写了 bind-address、没开 allow-lan"的配置会让每次重启都
+	// 白等满 10 秒超时（见 listener.go 的 genAddr）
+	probeBindAddress := ""
+	if coreCfg := getCoreConfig(); coreCfg.AllowLan {
+		probeBindAddress = coreCfg.BindAddress
+	}
+	addr := net.JoinHostPort(coreProbeHost(probeBindAddress), fmt.Sprintf("%d", port))
+	deadline := time.Now().Add(coreReadyTimeout)
+	for time.Now().Before(deadline) {
+		// 程序开始退出就立即结束等待，否则用户点"退出"后还要干等满 10 秒超时。
+		// 本函数在 restartCore 里持 coreMutex 被调用，而退出清理（shutdownCore）也在这把锁上，
+		// 两边严格串行：核心是健康就按成功返回，交给随后持同一把锁的清理去摘代理；
+		// 进程已消失则如实返回失败
+		if appExiting.Load() {
+			gone := coreProcessGone(pid, exited)
+			log.Println("Application is exiting, stop waiting for core readiness")
+			return !gone
+		}
+
+		select {
+		case err := <-exited:
+			log.Println("Core exited during startup:", err)
+			return false
+		case <-time.After(coreReadyPollInterval):
+		}
+
+		conn, err := net.DialTimeout("tcp", addr, coreReadyPollInterval)
+		if err == nil {
+			_ = conn.Close()
+			log.Println("Core proxy port is ready:", addr)
+			return true
+		}
+	}
+
+	// 超时前最后确认一次进程是否还活着：等待窗口从 500ms 拉长到 10s 后，
+	// "核心在窗口内崩溃"被误判成启动成功的概率显著变大
+	if coreProcessGone(pid, exited) {
+		log.Println("Core is gone before the readiness deadline")
+		return false
+	}
+
+	log.Printf("Core proxy port %s not ready after %v, continue anyway\n", addr, coreReadyTimeout)
+	return true
+}
+
+// coreProbeHost 把生效的 bind-address 映射成一个可拨号的地址。
+// allow-lan 关闭时调用方传空串（mihomo 此时固定监听 127.0.0.1）；开启时
+// "*" 表示监听所有网卡，回环同样可达，其余具体地址则绑到哪就探哪
+func coreProbeHost(bindAddress string) string {
+	switch strings.TrimSpace(bindAddress) {
+	case "", "*", "0.0.0.0", "::", "[::]":
+		return "127.0.0.1"
+	default:
+		host := strings.TrimSpace(bindAddress)
+		// 去掉可能带的 IPv6 方括号，JoinHostPort 会自行处理
+		host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+		return host
+	}
+}
+
+// shutdownCore 退出路径专用：在 coreMutex 保护下清代理并停核心。
+// fatal / onExit 原先不持任何锁就直接 stopCore，与在途的 restartCore 交错时
+// 可能"先被停掉、又被重新拉起"，留下一个没人管的孤儿进程。
+// 与 restartCore 共用一把锁后，两边严格串行；配合 appExiting 置位，
+// 后到的那一方会直接放弃
+func shutdownCore() {
+	// 不用无条件 Lock：fatal 也可能从 panic 恢复路径进来，而 panic 可能正好发生在
+	// coreMutex 的保护区内，非重入锁会把退出流程永久卡死。
+	// 有限等待即可：常见情况下锁是空闲的，立刻拿到；真有在途重启时，它每动核心进程前
+	// 都会复查 appExiting，会自己放弃，等待上限不必覆盖它完整的停止耗时
+	const wait = 2 * time.Second
+	deadline := time.Now().Add(wait)
+	for !coreMutex.TryLock() {
+		if time.Now().After(deadline) {
+			log.Println("Core mutex still held during shutdown, cleaning up without it")
+			unsetCoreProxy()
+			stopCore()
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	defer coreMutex.Unlock()
+	unsetCoreProxy()
+	stopCore()
 }
 
 // stopCore 停止核心进程
@@ -324,10 +535,19 @@ func stopCore() bool {
 	return true
 }
 
-// restartCore 重启核心进程
+// restartCore 重启核心进程。
+// 退出保护放在这里而不是各调用方：onExit / fatal 的清理路径不持锁，一旦本函数开始执行，
+// 唯一可靠的判断点就是"动核心进程的这一刻"，在它之前任何时刻开始退出都应当放弃重启
 func restartCore() bool {
 	coreMutex.Lock()
 	defer coreMutex.Unlock()
+
+	// 程序已在退出：退出清理会 unsetCoreProxy + stopCore，这里若继续 startCore
+	// 就会留下一个脱离管理的核心进程，且系统代理已被清空
+	if appExiting.Load() {
+		log.Println("Application is exiting, skip core restart")
+		return false
+	}
 	return stopCore() && startCore()
 }
 
@@ -345,15 +565,37 @@ func isCoreRunning() bool {
 }
 
 func setProxyEnv(proxyUrl string) {
+	p := proxyUrl
+	programProxy.Store(&p)
 	for _, k := range proxyEnvVars {
 		_ = os.Setenv(k, proxyUrl)
 	}
 }
 
 func unsetProxyEnv() {
+	programProxy.Store(nil)
 	for _, k := range proxyEnvVars {
 		_ = os.Unsetenv(k)
 	}
+}
+
+// httpProxyFunc 供本程序的出站请求使用，按当前时刻的代理状态决定是否走代理：
+// 程序设置过代理（system 模式且核心在跑）就用它；否则读用户自己的环境变量。
+// 这里每次请求都会重新执行，所以模式切换能立刻生效
+func httpProxyFunc(req *http.Request) (*url.URL, error) {
+	if p := programProxy.Load(); p != nil {
+		return url.Parse(*p)
+	}
+	return http.ProxyFromEnvironment(req)
+}
+
+// newHTTPClient 创建使用 httpProxyFunc 的 http.Client。
+// 不能直接 &http.Client{Timeout: ...}：不指定 Transport 时用的是 http.DefaultTransport，
+// 其 Proxy 是 http.ProxyFromEnvironment 且带进程级缓存，system → tun 切换后仍走旧端口
+func newHTTPClient(timeout time.Duration) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = httpProxyFunc
+	return &http.Client{Timeout: timeout, Transport: transport}
 }
 
 // 设置系统代理为core配置的代理

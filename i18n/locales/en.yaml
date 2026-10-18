@@ -15,6 +15,25 @@ msg:
         missing_port: "Attribute [mixed-port] or [port] is missing in the config file"
         write_running_failed: "Failed to write the running config: {{.Error}}"
         tun_without_admin: "TUN mode requires administrator privileges, please run Gohomo as administrator."
+  # 订阅
+  subscription:
+    bad_url: "Invalid subscription URL: {{.Error}}"
+    request_failed: "Failed to request the subscription: {{.Error}}"
+    http_error: "Subscription returned an unexpected status code: HTTP {{.Code}}"
+    read_failed: "Failed to read the subscription content: {{.Error}}"
+    too_large: "Subscription content exceeds the {{.Size}}MB limit"
+    empty: "Subscription returned empty content"
+    invalid: "Subscription content is not a valid Mihomo config. Please make sure you are using a Mihomo-format subscription link."
+    invalid_file: "The config file is not a valid Mihomo config, please check its contents."
+    file_not_found: "Config file not found: {{.Path}}"
+    file_is_dir: "The config path points to a directory, not a file: {{.Path}}"
+    file_read_failed: "Failed to read the config file: {{.Path}}\n{{.Error}}"
+    file_empty: "The config file is empty: {{.Path}}"
+    file_self: "The config file cannot point at the subscription's own output file: {{.Path}}"
+    write_failed: "Failed to write the core config: {{.Error}}"
+    unusable: "The subscription content cannot be used as a core config, the previous config was kept: {{.Error}}"
+    updated: "Subscription [{{.Name}}] updated"
+    edit_warning: "This config is maintained automatically by subscription [{{.Name}}]; manual edits will be overwritten the next time the subscription updates.\n\nFor changes you want to keep, use \"core-override\" instead.\n\nOpen the file anyway?"
   # 提示消息
   info:
     no_update: "You are using the latest version."
@@ -50,6 +69,10 @@ tray:
       direct: "Direct"
   restart_core: "Restart Core"
   edit_config: "Edit Config"
+  subscription:
+    title: "Subscription"
+    none: "No Subscription"
+    update: "Update Subscription"
   core_dashboard:
     title: "Core Dashboard"
     options:

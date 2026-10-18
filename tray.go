@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"sync"
+	"sync/atomic"
 
 	"github.com/energye/systray"
 	"golang.org/x/sys/windows"
@@ -29,7 +31,16 @@ type TrayMenu struct {
 		Direct *systray.MenuItem
 	}
 
+	Subscription struct {
+		Menu   *systray.MenuItem   // 订阅子菜单：订阅相关操作与选择都收在此处
+		Update *systray.MenuItem   // 手动更新订阅（子菜单首项）
+		None   *systray.MenuItem   // 不使用订阅，回退手工 config.yaml
+		Items  []*systray.MenuItem // 各订阅项，与配置下标一一对应
+		Names  []string            // 各订阅项对应的名称
+	}
+
 	RestartCore *systray.MenuItem
+	EditConfig  *systray.MenuItem // 编辑核心配置；订阅启用时先提示再打开
 
 	Dashboard struct {
 		Menu  *systray.MenuItem
@@ -43,7 +54,21 @@ type TrayMenu struct {
 	}
 }
 
-var trayMenu TrayMenu
+var (
+	trayMenu TrayMenu
+
+	// trayMenuMutex 串行化所有菜单状态更新。
+	// updateTrayMenu 会被多条 goroutine 并发调用（changeAppConfig / reloadFromDisk 持
+	// appConfigMutex 的路径，以及订阅刷新结束后不持锁的 defer），而 systray 的 MenuItem
+	// 字段（title/checked/disabled）与 syncSubscriptionMenu 重建的 Items/Names 切片
+	// 都不是并发安全的：一边重算切片一边遍历会越界 panic，字段写入也会互相覆盖
+	trayMenuMutex sync.Mutex
+
+	// traySubscriptionRefreshing 标记"更新订阅"正在执行。
+	// 菜单同步会按配置 Enable/Disable 该项，若不记住这个状态，任何一个无关的
+	// updateTrayMenu（切核心日志、外部改 yaml）都会在下载中途把它重新点亮，允许再排一次下载
+	traySubscriptionRefreshing atomic.Bool
+)
 
 // 初始化系统托盘
 func initSystray() {
@@ -111,17 +136,57 @@ func onReady() {
 	trayMenu.RestartCore = systray.AddMenuItem(I.TranSys("tray.restart_core", nil), "")
 	trayMenu.RestartCore.Click(func() {
 		// 主线程同步 Disable，避免连点窗口
-		trayMenu.RestartCore.Disable()
+		disableMenuItem(trayMenu.RestartCore)
 		go func() {
-			defer trayMenu.RestartCore.Enable()
+			defer enableMenuItem(trayMenu.RestartCore)
 			// 复用配置变更路径里"重启核心 + 调代理"的同一份逻辑，并与连点 / 外部编辑串行
 			restartCoreManually()
 		}()
 	})
 
-	systray.AddMenuItem(I.TranSys("tray.edit_config", nil), "").Click(func() {
-		// 打开配置文件
-		_ = shellOpen(coreConfigPath)
+	trayMenu.EditConfig = systray.AddMenuItem(I.TranSys("tray.edit_config", nil), "")
+	trayMenu.EditConfig.Click(func() {
+		// 必须异步：本回调由 systray 在 runtime.LockOSThread 的消息泵 goroutine 上
+		// 同步调用，而 currentCoreConfigPath 要取 appConfigMutex —— 该锁在核心重启
+		// 期间被持有时长达秒级。在 UI 线程上等锁会冻住消息泵，托盘与菜单一起卡死
+		go func() {
+			// 订阅启用时该文件由订阅维护，手工修改会在下次更新时被覆盖。
+			// 不置灰（用户仍可能想查看当前内容），改为打开前提示一次
+			if name := activeSubscriptionName(); name != "" {
+				if !messageBoxConfirm(AppName, I.TranSys("msg.subscription.edit_warning", map[string]any{"Name": name})) {
+					return
+				}
+			}
+			_ = shellOpen(currentCoreConfigPath())
+		}()
+	})
+
+	// 订阅子菜单：订阅相关的操作与选择全部收在此处，根菜单不再出现孤立的订阅项。
+	// 顺序即创建顺序：更新订阅（动作）置顶、不使用订阅、随后是按配置动态伸缩的订阅列表。
+	// 标题在 updateTrayMenu 中补上当前启用的订阅名（与代理模式 / 运行模式一致）
+	trayMenu.Subscription.Menu = systray.AddMenuItem(I.TranSys("tray.subscription.title", nil), "")
+	trayMenu.Subscription.Update = trayMenu.Subscription.Menu.AddSubMenuItem(I.TranSys("tray.subscription.update", nil), "")
+	trayMenu.Subscription.Update.Click(func() {
+		// 先置位再同步 Disable：之后任何一次 updateTrayMenu（包括本 goroutine 结束时那次）
+		// 都会据此保持置灰，直到这次下载真正结束
+		traySubscriptionRefreshing.Store(true)
+		// 主线程同步 Disable，避免连点造成重复下载
+		disableMenuItem(trayMenu.Subscription.Update)
+		go func() {
+			defer func() {
+				traySubscriptionRefreshing.Store(false)
+				// 不能无条件 Enable：下载期间用户可能点了"不使用订阅"，那时
+				// syncSubscriptionMenu 已按"无启用订阅"把它置灰，这里的 Enable 会把
+				// 菜单状态改回与配置不符，让一个点了没反应的项重新可点。
+				// 重新同步一次，由配置决定本项该启用还是置灰
+				updateTrayMenu(getAppConfig())
+			}()
+			refreshSubscription(true)
+		}()
+	})
+	trayMenu.Subscription.None = trayMenu.Subscription.Menu.AddSubMenuItemCheckbox(I.TranSys("tray.subscription.none", nil), "", false)
+	trayMenu.Subscription.None.Click(func() {
+		go changeAppConfig(WithEnabledSubscription(""))
 	})
 
 	trayMenu.Dashboard.Menu = systray.AddMenuItem(I.TranSys("tray.core_dashboard.title", nil), "")
@@ -186,19 +251,19 @@ func onReady() {
 
 	trayMenu.More.AutoStart = moreMenu.AddSubMenuItemCheckbox(I.TranSys("tray.more.options.auto_start", nil), "", false)
 	trayMenu.More.AutoStart.Click(func() {
-		go changeAppConfig(WithAutoStart(!trayMenu.More.AutoStart.Checked()))
+		go changeAppConfig(WithAutoStart(!checkedMenuItem(trayMenu.More.AutoStart)))
 	})
 
 	trayMenu.More.CoreLog = moreMenu.AddSubMenuItemCheckbox(I.TranSys("tray.more.options.core_log", nil), "", false)
 	trayMenu.More.CoreLog.Click(func() {
-		go changeAppConfig(WithCoreLogEnabled(!trayMenu.More.CoreLog.Checked()))
+		go changeAppConfig(WithCoreLogEnabled(!checkedMenuItem(trayMenu.More.CoreLog)))
 	})
 
 	trayMenu.More.CheckUpdate = moreMenu.AddSubMenuItem(I.TranSys("tray.more.options.check_update", nil), "")
 	trayMenu.More.CheckUpdate.Click(func() {
-		trayMenu.More.CheckUpdate.Disable()
+		disableMenuItem(trayMenu.More.CheckUpdate)
 		go func() {
-			defer trayMenu.More.CheckUpdate.Enable()
+			defer enableMenuItem(trayMenu.More.CheckUpdate)
 			checkAppUpdate()
 		}()
 	})
@@ -230,34 +295,40 @@ func onReady() {
 			return
 		}
 
-		// 展示核心版本
-		trayMenu.Core.SetTitle(fmt.Sprintf("%s %s", CoreShowName, getCoreVersion()))
-
+		// 取核心版本 / 运行状态 / 面板地址都可能阻塞（前者要 fork 核心，后者要枚举进程），
+		// 一律在锁外算好，锁内只做菜单写操作
+		coreTitle := fmt.Sprintf("%s %s", CoreShowName, getCoreVersion())
 		var statusText string
 		if isCoreRunning() {
 			statusText = I.TranSys("tray.core_status.running", nil)
 		} else {
 			statusText = I.TranSys("tray.core_status.stopped", nil)
 		}
-		trayMenu.RestartCore.SetTitle(fmt.Sprintf(
-			"%s [%s]",
-			I.TranSys("tray.restart_core", nil),
-			statusText,
-		))
+		restartTitle := fmt.Sprintf("%s [%s]", I.TranSys("tray.restart_core", nil), statusText)
+		dashCfg := getCoreConfig()
 
-		// 判断是否展示外部控制面板菜单项
-		tempConfig := getCoreConfig()
-		if tempConfig.ApiEnabled {
-			trayMenu.Dashboard.Menu.Show()
-			// 判断是否展示本地控制面板菜单项
-			if tempConfig.ExternalUiAddr != "" {
-				trayMenu.Dashboard.Local.Show()
+		// 菜单状态更新与 updateTrayMenu 共用同一把锁；ShowMenu 必须在锁外调用，
+		// 它会阻塞到菜单关闭，持锁会连带卡住所有配置变更路径
+		func() {
+			trayMenuMutex.Lock()
+			defer trayMenuMutex.Unlock()
+
+			trayMenu.Core.SetTitle(coreTitle)
+			trayMenu.RestartCore.SetTitle(restartTitle)
+
+			// 判断是否展示外部控制面板菜单项
+			if dashCfg.ApiEnabled {
+				trayMenu.Dashboard.Menu.Show()
+				// 判断是否展示本地控制面板菜单项
+				if dashCfg.ExternalUiAddr != "" {
+					trayMenu.Dashboard.Local.Show()
+				} else {
+					trayMenu.Dashboard.Local.Hide()
+				}
 			} else {
-				trayMenu.Dashboard.Local.Hide()
+				trayMenu.Dashboard.Menu.Hide()
 			}
-		} else {
-			trayMenu.Dashboard.Menu.Hide()
-		}
+		}()
 
 		if err := menu.ShowMenu(); err != nil {
 			log.Println("Failed to show menu:", err)
@@ -271,12 +342,41 @@ func onReady() {
 
 func onExit() {
 	// 退出程序后的处理操作
-	unsetCoreProxy()
-	stopCore()
+	// 先置位，让在途的订阅刷新让路，避免与下面的清理交错操作同一个核心进程
+	appExiting.Store(true)
+	// 经 coreMutex 与 restartCore 串行：直接 stopCore 会与在途重启交错，
+	// 把刚被拉起的核心留在后台
+	shutdownCore()
 	// 不调用 os.Exit：让 systray.Run 自然返回，main 函数 return 后 defer 才能执行（关日志文件、释放单实例锁）
 }
 
+// 以下三个包装在托盘菜单锁内读写单项状态。
+// 托盘回调与配置变更会碰同一批菜单项，直接调 systray 的 Disable/Enable/Checked
+// 会绕过 updateTrayMenu 持有的那把锁，既可能互相覆盖，也是数据竞争
+func disableMenuItem(item *systray.MenuItem) {
+	trayMenuMutex.Lock()
+	defer trayMenuMutex.Unlock()
+	item.Disable()
+}
+
+func enableMenuItem(item *systray.MenuItem) {
+	trayMenuMutex.Lock()
+	defer trayMenuMutex.Unlock()
+	item.Enable()
+}
+
+func checkedMenuItem(item *systray.MenuItem) bool {
+	trayMenuMutex.Lock()
+	defer trayMenuMutex.Unlock()
+	return item.Checked()
+}
+
 func updateTrayMenu(appConfig *AppConfig) {
+	// 锁只护菜单状态，不涉及任何 I/O：调用方可能正持着 appConfigMutex，
+	// 在这里做慢操作会把整条配置链路一起拖住
+	trayMenuMutex.Lock()
+	defer trayMenuMutex.Unlock()
+
 	trayMenu.ProxyMode.Menu.SetTitle(fmt.Sprintf(
 		"%s [%s]",
 		I.TranSys("tray.proxy_mode.title", nil),
@@ -325,5 +425,94 @@ func updateTrayMenu(appConfig *AppConfig) {
 		trayMenu.More.CoreLog.Check()
 	} else {
 		trayMenu.More.CoreLog.Uncheck()
+	}
+
+	syncSubscriptionMenu(appConfig)
+}
+
+// syncSubscriptionMenu 让订阅菜单与配置保持一致。
+// 菜单项按名称复用已创建的实例（systray 的 Hide/Show 在 Windows 上就是 RemoveMenu/InsertMenuItem），
+// 只对失效项 Hide、对新项 Add，不整表重建，避免丢失菜单状态
+func syncSubscriptionMenu(appConfig *AppConfig) {
+	// 名称 → 已有菜单项，用于复用
+	existing := make(map[string]*systray.MenuItem, len(trayMenu.Subscription.Items))
+	for i, name := range trayMenu.Subscription.Names {
+		existing[name] = trayMenu.Subscription.Items[i]
+	}
+
+	var items []*systray.MenuItem
+	var names []string
+	activeName := ""
+	if active := enabledSubscription(appConfig); active != nil {
+		activeName = active.Name
+	}
+
+	for _, sub := range appConfig.Subscriptions {
+		item, ok := existing[sub.Name]
+		if !ok {
+			// 新出现的订阅：创建并绑定点击事件
+			name := sub.Name
+			item = trayMenu.Subscription.Menu.AddSubMenuItemCheckbox(name, "", false)
+			item.Click(func() {
+				go changeAppConfig(WithEnabledSubscription(name))
+			})
+		}
+		item.Show()
+		if sub.Name == activeName {
+			item.Check()
+		} else {
+			item.Uncheck()
+		}
+		items = append(items, item)
+		names = append(names, sub.Name)
+	}
+
+	// 配置里已删除的订阅：隐藏即可。
+	// 不改写 Click：systray 在消息泵里读取 item.click 时并不持本程序的锁，
+	// 中途替换回调本身就是一个数据竞争。窗口期的误点由 WithEnabledSubscription
+	// 兜底——名称已不在配置里时它不会写入任何启用态
+	kept := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		kept[name] = struct{}{}
+	}
+	for i, name := range trayMenu.Subscription.Names {
+		if _, alive := kept[name]; alive {
+			continue
+		}
+		trayMenu.Subscription.Items[i].Hide()
+	}
+
+	if activeName == "" {
+		trayMenu.Subscription.None.Check()
+	} else {
+		trayMenu.Subscription.None.Uncheck()
+	}
+
+	trayMenu.Subscription.Items = items
+	trayMenu.Subscription.Names = names
+
+	// 用户没有配置任何订阅时，整个订阅子菜单隐藏：
+	// 里面只剩一个"不使用订阅"毫无意义。这样不订阅的用户看到的菜单与加入本功能前完全一致。
+	// 子项随菜单一并隐藏（Hide 在 Windows 上是 RemoveMenu），无需单独处理
+	if len(appConfig.Subscriptions) == 0 {
+		trayMenu.Subscription.Menu.Hide()
+		return
+	}
+	trayMenu.Subscription.Menu.Show()
+
+	// 标题带上当前启用的订阅名，未启用时不加后缀
+	if activeName == "" {
+		trayMenu.Subscription.Menu.SetTitle(I.TranSys("tray.subscription.title", nil))
+		// 「更新订阅」此时无事可做，置灰表示暂不可用
+		trayMenu.Subscription.Update.Disable()
+	} else {
+		trayMenu.Subscription.Menu.SetTitle(fmt.Sprintf("%s [%s]", I.TranSys("tray.subscription.title", nil), activeName))
+		// 下载进行中不回写该项状态：点击处理已经同步 Disable 过，这里若按配置 Enable
+		// 就会把置灰撤销掉，用户再点一次便排进第二次下载（先卡在 subscriptionMutex 上，
+		// 上一次结束后又完整跑一遍，还可能再重启一次核心）。
+		// 也不能在这里强制 Disable：下载结束时没有任何地方会来恢复，项会永久失效
+		if !traySubscriptionRefreshing.Load() {
+			trayMenu.Subscription.Update.Enable()
+		}
 	}
 }

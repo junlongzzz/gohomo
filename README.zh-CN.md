@@ -12,45 +12,42 @@
 
 ## 🚀 使用方法
 
-1. 从 [Releases](https://github.com/junlongzzz/gohomo/releases/latest) 页面下载最新版本。
+1. 从 [Releases](https://github.com/junlongzzz/gohomo/releases/latest) 下载并解压。
 
-2. 下载 [Mihomo](https://github.com/MetaCubeX/mihomo/releases) 可执行文件，并准备其配置文件 `config.yaml` 或
-   `config.yml`。
+2. 下载 [Mihomo](https://github.com/MetaCubeX/mihomo/releases) 可执行文件，放入 `gohomo.exe` 同级的 `data`
+   目录（目录不存在会自动创建）。程序启动时若没找到核心，会提示你前往下载。
 
-   > 配置文件可选，不存在时程序会默认创建可运行的最小配置文件，后续通过程序内的「编辑配置」功能再进行自定义编辑即可。
+3. 运行 `gohomo.exe`，程序在系统托盘启动。
 
-3. 将以上文件放在 `gohomo.exe` 同级的 `data` 目录下（`data` 目录不存在时程序会自动创建）。
+核心配置文件有两种来源，任选其一：
 
-4. 运行 `gohomo.exe`，程序会在系统托盘中启动。
-
-5. 开始使用 🎉
-
----
-
-## ⚙️ 应用配置
-
-应用配置储存在 `gohomo.exe` 同级 `data` 目录下的 `gohomo.yaml` 文件内，可通过程序内的「应用配置」功能进行编辑。
-
-| 配置项                | 类型            | 说明                                                               | 默认值       |
-|--------------------|---------------|------------------------------------------------------------------|-----------|
-| `auto-start`       | bool          | 是否开机自动启动程序 *                                                     | `false`   |                                                                 | `false`   |
-| `proxy-by-pass`    | array(string) | 不走代理（直连）的地址列表，仅在系统代理模式下生效                                        | 常见私有 IP 段 |
-| `proxy-mode`       | string        | 代理模式：`close` 关闭、`system` 系统代理、`tun` TUN 模式 *                     | `system`  |
-| `core-log-enabled` | bool          | 是否将核心的运行日志写入文件 *                                                 | `false`   |
-| `core-run-mode`    | string        | 核心运行模式：`rule` 规则、`global` 全局、`direct` 直连 *                       | `rule`    |
-| `core-override`    | map           | 核心配置覆写，可自定义或覆盖 `Mihomo` 任意配置项，详见 [覆写规则](./docs/core-override.md) | `{}`      |
-
-> 配置说明后面标有 `*` 表示该配置项可在 **托盘界面** 内修改（推荐）。
-
-> 应用配置修改后会立即生效，无需重启程序或核心。
-
-> Mihomo 核心配置文件修改后，需要手动「重启核心」。
+- **订阅（推荐）** —— 在托盘的 **订阅** 菜单中选择，或直接编辑 `data/gohomo.yaml` 里的 `subscriptions`。
+  详见 [订阅配置](./docs/subscription.md)。
+- **手工维护** —— 自行放置 `data/config.yaml`。不存在时程序会生成一份可运行的最小配置，之后可用托盘的 **编辑配置** 打开修改。
 
 ---
+
+## ⚙️ 程序设置
+
+程序设置位于 `data/gohomo.yaml`，可用托盘的 **程序设置** 打开。最后一列标注了该项是否能在托盘菜单里直接改。
+
+| 配置项                | 类型            | 说明                                                               | 默认值       | 托盘可改   |
+|--------------------|---------------|------------------------------------------------------------------|-----------|--------|
+| `auto-start`       | bool          | 是否开机自动启动程序                                                       | `false`   | 是    |
+| `proxy-by-pass`    | array(string) | 不走代理（直连）的地址列表，仅在系统代理模式下生效                                        | 常见私有 IP 段 | 否    |
+| `proxy-mode`       | string        | 代理模式：`close` 关闭、`system` 系统代理、`tun` TUN 模式（需管理员权限）                 | `system`  | 是    |
+| `core-log-enabled` | bool          | 是否将核心的运行日志写入文件                                                   | `false`   | 是    |
+| `core-run-mode`    | string        | 核心运行模式：`rule` 规则、`global` 全局、`direct` 直连                           | `rule`    | 是    |
+| `core-override`    | map           | 核心配置覆写，可自定义或覆盖 `Mihomo` 任意配置项，详见 [覆写规则](./docs/core-override.md) | `{}`      | 否    |
+| `subscriptions`    | array(map)    | 订阅列表，用于自动获取核心配置，详见 [订阅配置](./docs/subscription.md)                | `[]`      | 切换启用 |
+
+程序设置的改动立即生效。核心配置（文件）的改动需要点一次 **重启核心**。
 
 ## ⚠️ 注意事项
 
-- 启用 **TUN 模式** 需要管理员权限运行程序。
+- **TUN 模式** 需要以管理员身份运行程序。
+- 启用订阅后，`data/config.yaml` 由订阅自动维护，手工修改会在下次更新时被覆盖。需要长期保留的调整请用
+  `core-override`，打开该文件时程序也会先提示。详见 [订阅配置](./docs/subscription.md)。
 
 ---
 
