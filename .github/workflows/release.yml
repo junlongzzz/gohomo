@@ -13,10 +13,6 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        goos: [ windows ]
-        goarch: [ amd64, arm64 ]
 
     outputs:
       COMMIT_TAG: ${{ steps.commit-info.outputs.COMMIT_TAG }}
@@ -31,33 +27,38 @@ jobs:
           go-version-file: go.mod
           check-latest: true
 
+      - name: Set up Task
+        uses: go-task/setup-task@v2
+
       - name: Get commit info
         id: commit-info
         run: |
-          COMMIT_SHA_SHORT=$(git rev-parse --short HEAD)
           COMMIT_TAG=$(git describe --tags --abbrev=0)
-          echo "COMMIT_SHA_SHORT=$COMMIT_SHA_SHORT" >> $GITHUB_ENV
           echo "COMMIT_TAG=$COMMIT_TAG" >> $GITHUB_ENV
           echo "COMMIT_TAG=$COMMIT_TAG" >> $GITHUB_OUTPUT
 
-      - name: Build for ${{ matrix.goos }}/${{ matrix.goarch }}
-        env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          CGO_ENABLED: 0
-          LDFLAGS: '-s -w -X main.build=${{ env.COMMIT_SHA_SHORT }} -X main.version=${{ env.COMMIT_TAG }} -H=windowsgui'
+      - name: Build all targets
+        run: task build
+
+      - name: Package Linux scripts
         run: |
-          go version
-          go mod tidy
-          go build -ldflags="${{ env.LDFLAGS }}" -trimpath -buildvcs=false -o out/gohomo.exe .
-          cd out
-          zip -r gohomo-${{ matrix.goos }}-${{ matrix.goarch }}-${{ env.COMMIT_TAG }}.zip *
-          cd ..
+          for arch in amd64 arm64; do
+            cp scripts/install-linux.sh "out/linux-$arch/install-linux.sh"
+            cp scripts/uninstall-linux.sh "out/linux-$arch/uninstall-linux.sh"
+            cp static/icon.png "out/linux-$arch/icon.png"
+            chmod +x "out/linux-$arch/install-linux.sh" "out/linux-$arch/uninstall-linux.sh"
+          done
+
+      - name: Create archives
+        run: |
+          for target in windows-amd64 windows-arm64 linux-amd64 linux-arm64; do
+            (cd "out/$target" && zip -r "../gohomo-$target-$COMMIT_TAG.zip" .)
+          done
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: gohomo-${{ matrix.goos }}-${{ matrix.goarch }}
+          name: gohomo-all
           path: out/*.zip
 
   release:

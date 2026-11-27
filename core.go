@@ -173,10 +173,43 @@ func ensureCoreConfigPath() {
 	}
 }
 
-// initCore 加载核心配置并启动核心进程
-func initCore() {
+// initCore 加载核心配置并启动核心进程。
+// 返回 false 表示当前进程即将退出，由提权重启的新实例接管。
+func initCore() bool {
 	// 订阅产物或手工配置此时都应已就位，兜底创建必须在此刻之前完成
 	ensureCoreConfigPath()
+
+	// 启动时先处理 TUN 权限，避免配置是 TUN 却直接退出。
+	// Linux：核心文件被替换（更新核心）后 capability 会丢失，可原地用 pkexec 重新授权；
+	// Windows：TUN 必须整个进程提权，询问后以管理员身份重启自己。
+	// 取消授权/重启则本次运行退回系统代理，用户可稍后从托盘重新切换。
+	if getAppConfig().ProxyMode == ProxyModeTun && !canRunTun() {
+		switch {
+		case tunElevationRestartSupported():
+			if messageBoxConfirm(AppName, I.TranSys("msg.info.tun_restart_as_admin", nil)) {
+				launched, err := restartElevatedForTun()
+				if err != nil {
+					messageBoxAlert(AppName, I.TranSys("msg.error.core.config.tun_restart_failed", map[string]any{"Error": err}))
+				} else if launched {
+					return false // 新实例会等待单实例锁后接管，并应用配置里的 TUN
+				}
+			}
+		case tunPermissionGrantSupported():
+			if messageBoxConfirm(AppName, I.TranSys("msg.info.tun_grant_permission", nil)) {
+				if grantErr := grantCoreTunPermission(); grantErr != nil {
+					log.Println("Failed to grant TUN permission:", grantErr)
+					messageBoxAlert(AppName, fmt.Sprint(grantErr))
+				}
+			}
+		}
+		if !canRunTun() {
+			cfg := *getAppConfig()
+			cfg.ProxyMode = ProxyModeSystem
+			appConfig.Store(&cfg)
+			log.Println("TUN permission missing, falling back to system proxy")
+			sendNotification(I.TranSys("msg.info.tun_permission_fallback", nil))
+		}
+	}
 
 	// 加载核心配置
 	if err := loadCoreConfig(); err != nil {
@@ -194,6 +227,7 @@ func initCore() {
 	} else {
 		fatal(I.TranSys("msg.error.core.start_failed", nil))
 	}
+	return true
 }
 
 // buildCoreConfig 把原始核心配置与应用配置合并成最终配置，并校验其可用性。
@@ -269,9 +303,10 @@ func loadCoreConfig() error {
 	if err != nil {
 		return err
 	}
-	// TUN 需要核心创建虚拟网卡，没有管理员权限起不来。
-	// 这项检查留在运行时而非 buildCoreConfig：订阅落盘前的校验只看内容本身
-	if getAppConfig().ProxyMode == ProxyModeTun && !isRunAsAdmin() {
+	// TUN 需要核心创建虚拟网卡：进程本身有 root/CAP_NET_ADMIN，或核心文件被授予了
+	// CAP_NET_ADMIN 才起得来。这项检查留在运行时而非 buildCoreConfig：
+	// 订阅落盘前的校验只看内容本身
+	if getAppConfig().ProxyMode == ProxyModeTun && !canRunTun() {
 		return errors.New(I.TranSys("msg.error.core.config.tun_without_admin", nil))
 	}
 	tempConfig.Secret = cast.ToString(mergedConfig["secret"])
@@ -330,6 +365,7 @@ func loadCoreConfig() error {
 
 	// 配置解析校验成功，临时配置提交给正式配置
 	coreConfig.Store(tempConfig)
+	notifyTrayRuntimeChanged()
 	log.Println("Core config loaded:", coreConfigPath)
 	return nil
 }
@@ -360,12 +396,15 @@ func startCore() bool {
 
 	pid := int32(cmd.Process.Pid)
 	coreActivePid.Store(pid)
+	notifyTrayRuntimeChanged()
 
 	// 同时异步等待进程退出，在退出时清空 PID，避免后续操作误用已退出的 PID
 	exited := make(chan error, 1)
 	go func() {
 		err := cmd.Wait()
 		coreActivePid.CompareAndSwap(pid, 0)
+		// 核心自行退出（崩溃/被杀）时立即刷新托盘状态
+		notifyTrayRuntimeChanged()
 		exited <- err
 	}()
 	if !waitCoreReady(pid, exited) {
@@ -509,7 +548,7 @@ func stopCore() bool {
 
 	// 通过 PID 查找进程对象，验证是否为核心进程
 	if p := findProcessByPid(pid); p != nil {
-		if name, _ := p.Name(); !strings.EqualFold(name, coreName) {
+		if !processNameMatches(p, coreName) {
 			pid = 0 // PID 存活但不是核心进程，按名称兜底查找
 		}
 	} else {
@@ -531,6 +570,7 @@ func stopCore() bool {
 		return false
 	}
 	coreActivePid.Store(0)
+	notifyTrayRuntimeChanged()
 	log.Println("Core stopped, pid:", pid)
 	return true
 }
@@ -602,13 +642,11 @@ func newHTTPClient(timeout time.Duration) *http.Client {
 func setCoreProxy() bool {
 	host := "127.0.0.1"
 	port := fmt.Sprintf("%d", getCoreConfig().HttpProxyPort)
-	set := setProxy(true, host, port, strings.Join(getAppConfig().ProxyByPass, ";"))
-	if set {
-		// host/port 已知，直接拼装代理环境变量，省去一次系统代理回查
-		setProxyEnv(fmt.Sprintf("http://%s:%s", host, port))
-	} else {
-		unsetProxyEnv()
-	}
+	set := setProxy(true, host, port, formatProxyBypass(getAppConfig().ProxyByPass))
+	// host/port 已知，直接拼装代理环境变量，省去一次系统代理回查。
+	// 即使系统代理设置失败（例如 Linux 上不受支持的桌面），本程序与子进程
+	// 仍可通过核心端口上网，订阅刷新不会因此失效。
+	setProxyEnv(fmt.Sprintf("http://%s:%s", host, port))
 	return set
 }
 

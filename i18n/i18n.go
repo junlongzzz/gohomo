@@ -13,7 +13,6 @@ import (
 
 	"github.com/nicksnyder/go-i18n/v2/i18n"
 	"go.yaml.in/yaml/v3"
-	"golang.org/x/sys/windows"
 	"golang.org/x/text/language"
 )
 
@@ -119,7 +118,7 @@ func (i *I18n) getLocalizer(lang string) *i18n.Localizer {
 	return actual.(*i18n.Localizer)
 }
 
-// detectSystemLang 优先读 LANG/LC_* 环境变量，否则调用 Win32 API 获取用户首选 UI 语言
+// detectSystemLang 优先读 LANG/LC_* 环境变量，否则用平台 API 获取用户首选 UI 语言
 func (i *I18n) detectSystemLang(defaultLang string) string {
 	// 1. check common env vars
 	envVars := []string{"LANG", "LC_ALL", "LC_MESSAGES"}
@@ -130,9 +129,9 @@ func (i *I18n) detectSystemLang(defaultLang string) string {
 			}
 		}
 	}
-	// 2. windows API
-	if langs, err := windows.GetUserPreferredUILanguages(windows.MUI_LANGUAGE_NAME); err == nil && len(langs) > 0 {
-		if parsed := i.parseLangFromEnv(langs[0]); parsed != "" {
+	// 2. 平台兜底：Windows 读取用户首选 UI 语言，其他平台返回空
+	for _, lang := range systemLanguageCandidates() {
+		if parsed := i.parseLangFromEnv(lang); parsed != "" {
 			return parsed
 		}
 	}

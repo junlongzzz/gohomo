@@ -142,10 +142,8 @@ const (
 )
 
 var (
-	//go:embed static/icon.ico
-	trayIcon []byte // 托盘图标
 	//go:embed static/icon.png
-	notificationIcon []byte // 通知图标
+	notificationIcon []byte // 通知图标（各平台通用）
 
 	appConfigPath    string                    // 应用配置文件路径
 	appConfig        atomic.Pointer[AppConfig] // 当前生效的应用配置
@@ -684,6 +682,33 @@ func yamlNodesEqual(a, b *yaml.Node) bool {
 	}
 }
 
+// applyStartupOptions 应用一次性启动参数。
+// Windows 以管理员身份重启后会带 --enable-tun：由新实例自己把模式写入配置，
+// 旧实例在 UAC 结果未知时不能提前改盘（用户取消 UAC 时必须保持原状）。
+func applyStartupOptions() {
+	if !hasCommandLineFlag(argEnableTun) {
+		return
+	}
+	if !canRunTun() {
+		log.Println("Ignore --enable-tun: administrator privileges are required")
+		return
+	}
+
+	appConfigMutex.Lock()
+	defer appConfigMutex.Unlock()
+
+	cfg := *getAppConfig()
+	if cfg.ProxyMode == ProxyModeTun {
+		return
+	}
+	cfg.ProxyMode = ProxyModeTun
+	if err := writeAppConfig(appConfigPath, &cfg); err != nil {
+		log.Println("Failed to write app config:", err)
+		return
+	}
+	appConfig.Store(&cfg)
+}
+
 // changeAppConfig 唯一的"主动修改配置"入口（托盘点击等 UI 触发）
 // 流程：拷贝当前配置 → 应用 option → 写盘 → applyAppConfig（store + 应用生效 + 刷新菜单）
 // 写盘失败则不更新内存，避免内存/磁盘分裂；写盘成功后 fsnotify 反弹会被 reloadFromDisk 用 DeepEqual 跳过
@@ -844,22 +869,74 @@ func refreshSystemProxy(cfg *AppConfig) {
 }
 
 func watchAppConfig() {
-	var debounceTimer *time.Timer
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		log.Println("Failed to watch app config:", err)
+		return
+	}
 
-	// OnConfigChange 由 viper 内部单一 fsnotify goroutine 串行调用
-	appConfigViper.OnConfigChange(func(e fsnotify.Event) {
-		if e.Op != fsnotify.Write {
-			return
-		}
-		// 尾随防抖：每次事件都重置 timer，500ms 内无新事件才真正执行
-		// 避免 Windows 上 fsnotify 对一次写入触发两次事件时丢掉最终状态
-		if debounceTimer != nil {
-			debounceTimer.Stop()
-		}
-		debounceTimer = time.AfterFunc(500*time.Millisecond, reloadFromDisk)
-	})
+	// 监听配置文件所在目录，而不是文件本身：
+	// Linux 桌面编辑器（gedit、VS Code、vim 等）保存时大多是"写临时文件 → 改名覆盖"，
+	// 原文件的 inode 会被替换。直接监听文件只能收到一次事件，之后 watch 就跟着旧 inode
+	// 一起失效；监听目录则每次保存都能收到新文件产生的 CREATE/RENAME。
+	// 同时不用 viper.WatchConfig（v1.21.0 内部也是监听目录，但仍有两个硬伤）：
+	//   - 配置文件被 Remove 后它的事件循环直接 return，之后热重载永久失效，
+	//     "先删后建"的保存方式会正好触发这条路径；
+	//   - 它只在 Write/Create 时回调，若回调再按 Write 过滤会漏掉编辑器 rename 覆盖
+	//     产生的 Create，所以这里自己收全部相关事件，不依赖它的语义。
+	if err = watcher.Add(filepath.Dir(appConfigPath)); err != nil {
+		log.Println("Failed to watch app config:", err)
+		_ = watcher.Close()
+		return
+	}
 
-	appConfigViper.WatchConfig()
+	go func() {
+		defer watcher.Close()
+
+		var debounceTimer *time.Timer
+		// 尾随防抖：每次事件都重置 timer，500ms 内无新事件才真正执行。
+		// 一次保存通常会产生多个事件（临时文件写入、改名、属性变化），防抖后只 reload 一次。
+		scheduleReload := func() {
+			if debounceTimer != nil {
+				debounceTimer.Stop()
+			}
+			debounceTimer = time.AfterFunc(500*time.Millisecond, reloadFromDisk)
+		}
+
+		configPath := filepath.Clean(appConfigPath)
+		// Windows 路径不区分大小写，事件名与配置路径可能仅大小写不同；
+		// Linux/macOS 必须保持大小写敏感比较，否则会误匹配同目录下的另一个文件
+		matchesConfig := func(name string) bool {
+			name = filepath.Clean(name)
+			if runtime.GOOS == "windows" {
+				return strings.EqualFold(name, configPath)
+			}
+			return name == configPath
+		}
+		for {
+			select {
+			case event, ok := <-watcher.Events:
+				if !ok {
+					return
+				}
+				if !matchesConfig(event.Name) {
+					continue
+				}
+				// Write：原地写入；Create：临时文件改名覆盖（Linux 编辑器常见）；
+				// Rename：原文件被改名备份；Remove：先删后建。
+				// 目录 watch 不会因 Remove 失效，防抖结束后重新读盘即可。
+				if event.Has(fsnotify.Write) || event.Has(fsnotify.Create) ||
+					event.Has(fsnotify.Rename) || event.Has(fsnotify.Remove) {
+					scheduleReload()
+				}
+			case err, ok := <-watcher.Errors:
+				if !ok {
+					return
+				}
+				log.Println("App config watcher error:", err)
+			}
+		}
+	}()
 }
 
 // reloadFromDisk fsnotify 防抖触发：重读 yaml 跟内存对比，不同就走 applyAppConfig
@@ -869,6 +946,9 @@ func reloadFromDisk() {
 	appConfigMutex.Lock()
 	defer appConfigMutex.Unlock()
 
+	if appExiting.Load() {
+		return
+	}
 	cfg, err := parseAppConfig()
 	if err != nil {
 		log.Println("Failed to reload app config:", err)

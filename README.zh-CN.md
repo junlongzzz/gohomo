@@ -2,7 +2,7 @@
 
 <img src="./logo.png" width="128" alt="logo">
 
-**一个使用 [Go](https://go.dev) 编写的 Mihomo 封装托盘工具，目前仅支持 Windows 平台。**
+**一个使用 [Go](https://go.dev) 编写的 Mihomo 封装托盘工具，支持 Windows 与 Linux。**
 
 ---
 

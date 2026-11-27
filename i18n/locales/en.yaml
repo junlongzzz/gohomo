@@ -15,6 +15,10 @@ msg:
         missing_port: "Attribute [mixed-port] or [port] is missing in the config file"
         write_running_failed: "Failed to write the running config: {{.Error}}"
         tun_without_admin: "TUN mode requires administrator privileges, please run Gohomo as administrator."
+        tun_permission_tool_missing: "setcap or pkexec not found. Please install libcap2-bin and polkit, or run manually:\n{{.Command}}"
+        tun_permission_failed: "Failed to grant permission to the core: {{.Error}}"
+        tun_permission_still_missing: "The authorization command finished, but the core still lacks CAP_NET_ADMIN. Make sure the filesystem supports extended attributes and AppArmor/SELinux is not blocking it."
+        tun_restart_failed: "Failed to restart as administrator: {{.Error}}"
   # 订阅
   subscription:
     bad_url: "Invalid subscription URL: {{.Error}}"
@@ -38,6 +42,9 @@ msg:
   info:
     no_update: "You are using the latest version."
     update_available: "New version available: {{.Version}}\nDo you want to download it?"
+    tun_grant_permission: "TUN mode requires the core to have network admin permission (CAP_NET_ADMIN).\n\nGrant it now? An administrator authentication dialog will appear; this is needed only once."
+    tun_restart_as_admin: "TUN mode requires administrator privileges.\n\nRestart Gohomo as administrator? A UAC prompt will appear."
+    tun_permission_fallback: "TUN permission is not available, so system proxy mode is used for this run. You can enable TUN again from the tray menu and follow the prompt to authorize it."
     about: |-
       Name: {{.Name}}
       Description: {{.Description}}
@@ -87,6 +94,7 @@ tray:
       work_dir: "Work Directory"
       powershell: "PowerShell"
       cmd: "Command Prompt"
+      terminal: "Terminal"
   more:
     title: "More"
     options:

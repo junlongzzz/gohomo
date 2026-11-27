@@ -3,14 +3,12 @@ package main
 import (
 	"fmt"
 	"log"
-	"os"
-	"os/exec"
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/energye/systray"
-	"golang.org/x/sys/windows"
 )
 
 // TrayMenu 需要动态控制的系统托盘菜单项
@@ -68,6 +66,25 @@ var (
 	// 菜单同步会按配置 Enable/Disable 该项，若不记住这个状态，任何一个无关的
 	// updateTrayMenu（切核心日志、外部改 yaml）都会在下载中途把它重新点亮，允许再排一次下载
 	traySubscriptionRefreshing atomic.Bool
+
+	// tunModeSwitching 防止连续点击 TUN 时弹出多个授权/提权窗口
+	tunModeSwitching atomic.Bool
+
+	// trayRuntimeReady 表示托盘菜单已构建完成，可以接受状态刷新请求
+	trayRuntimeReady atomic.Bool
+	// trayRefreshCh 合并刷新请求，容量 1 即可（只关心“需要刷新”）
+	trayRefreshCh = make(chan struct{}, 1)
+
+	// trayRuntimeState 记录最近一次写入托盘的动态内容。
+	// Linux 由后台定时刷新，比较后再写可避免每次 tick 都触发 DBus 菜单重建。
+	// 读写都在 trayMenuMutex 内。
+	trayRuntimeState struct {
+		initialized  bool
+		coreTitle    string
+		restartTitle string
+		dashVisible  bool
+		localVisible bool
+	}
 )
 
 // 初始化系统托盘
@@ -77,12 +94,68 @@ func initSystray() {
 	systray.Run(onReady, onExit)
 }
 
-func onReady() {
-	sendNotification(I.TranSys("tray.start_message", nil))
+// enableTunMode 切换 TUN 前检查权限。
+// Windows 需要整个进程提权：询问后以管理员身份重启自己；
+// Linux 只需要给核心文件加 capability，程序本身仍是普通用户。
+func enableTunMode() {
+	if !tunModeSwitching.CompareAndSwap(false, true) {
+		return
+	}
+	defer tunModeSwitching.Store(false)
 
+	if !canRunTun() {
+		if tunElevationRestartSupported() {
+			if !messageBoxConfirm(AppName, I.TranSys("msg.info.tun_restart_as_admin", nil)) {
+				return
+			}
+			launched, err := restartElevatedForTun()
+			if err != nil {
+				messageBoxAlert(AppName, I.TranSys("msg.error.core.config.tun_restart_failed", map[string]any{"Error": err}))
+				return
+			}
+			if !launched {
+				return // 用户取消了 UAC
+			}
+			// 新实例会等待本进程释放单实例锁后接管；退出时由 onExit 清理核心与系统代理
+			systray.Quit()
+			return
+		}
+
+		if !tunPermissionGrantSupported() {
+			messageBoxAlert(AppName, I.TranSys("msg.error.core.config.tun_without_admin", nil))
+			return
+		}
+		if !messageBoxConfirm(AppName, I.TranSys("msg.info.tun_grant_permission", nil)) {
+			return
+		}
+		if err := grantCoreTunPermission(); err != nil {
+			messageBoxAlert(AppName, fmt.Sprint(err))
+			return
+		}
+		// setcap 返回成功后再确认一次，避免文件系统不支持 xattr 或安全策略拦截时
+		// 把配置切到 TUN 却起不来核心
+		if !canRunTun() {
+			messageBoxAlert(AppName, I.TranSys("msg.error.core.config.tun_permission_still_missing", nil))
+			return
+		}
+	}
+	changeAppConfig(WithProxyMode(ProxyModeTun))
+}
+
+func onReady() {
 	if trayIcon != nil {
 		systray.SetIcon(trayIcon)
+		// Linux 后端在 onReady 与 DBus 属性导出之间并发执行：若 SetIcon 恰好落在
+		// IconPixmap 已构建、props 尚未赋值之间，初始图标会为空且不会补发 NewIcon。
+		// 延迟再设一次，确保桌面环境一定能拿到图标。
+		if !trayClickSupported() {
+			go func() {
+				time.Sleep(time.Second)
+				systray.SetIcon(trayIcon)
+			}()
+		}
 	}
+	sendNotification(I.TranSys("tray.start_message", nil))
 	systray.SetTitle(AppName)
 	systray.SetTooltip(AppName)
 
@@ -111,12 +184,7 @@ func onReady() {
 		go changeAppConfig(WithProxyMode(ProxyModeSystem))
 	})
 	trayMenu.ProxyMode.Tun.Click(func() {
-		// 切 TUN 前先拦截没有管理员权限的情况
-		if !isRunAsAdmin() {
-			go messageBoxAlert(AppName, I.TranSys("msg.error.core.config.tun_without_admin", nil))
-			return
-		}
-		go changeAppConfig(WithProxyMode(ProxyModeTun))
+		go enableTunMode()
 	})
 
 	trayMenu.RunMode.Menu = systray.AddMenuItem(I.TranSys("tray.run_mode.title", nil), "")
@@ -218,34 +286,18 @@ func onReady() {
 		_ = shellOpen(workDir)
 	})
 
-	var openShellFn = func(shell string) {
-		cmd := exec.Command(shell)
-		cmd.Dir = workDir
-		cmd.Env = os.Environ()
-		cmd.SysProcAttr = &windows.SysProcAttr{
-			CreationFlags: windows.CREATE_NEW_CONSOLE | windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_NEW_PROCESS_GROUP,
-		}
-		cmd.Stdin = os.Stdin
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Start(); err != nil {
-			go messageBoxAlert(AppName, fmt.Sprintf("Failed to start %s: %v", shell, err))
-		}
+	// 平台相关的终端入口：Windows 是 PowerShell/cmd，Linux 自动探测终端模拟器
+	for _, terminal := range terminalCommands() {
+		terminal := terminal
+		openMenu.AddSubMenuItem(I.TranSys(terminal.LabelKey, nil), "").Click(func() {
+			// 不阻塞托盘/DBus 回调：终端启动失败时的探测与回退都在后台完成
+			go func() {
+				if err := openTerminalCommand(terminal, workDir); err != nil {
+					messageBoxAlert(AppName, fmt.Sprintf("Failed to start terminal: %v", err))
+				}
+			}()
+		})
 	}
-	// 打开powershell
-	openMenu.AddSubMenuItem(I.TranSys("tray.open.options.powershell", nil), "").Click(func() {
-		ps := "pwsh.exe"
-		// 先判断 pwsh.exe 是否在环境变量内存在
-		if _, err := exec.LookPath(ps); err != nil {
-			// 不存在使用系统默认的 PowerShell
-			ps = "powershell.exe"
-		}
-		openShellFn(ps)
-	})
-	// 打开命令行
-	openMenu.AddSubMenuItem(I.TranSys("tray.open.options.cmd", nil), "").Click(func() {
-		openShellFn("cmd.exe")
-	})
 
 	moreMenu := systray.AddMenuItem(I.TranSys("tray.more.title", nil), "")
 
@@ -289,55 +341,97 @@ func onReady() {
 
 	updateTrayMenu(getAppConfig())
 
-	// 托盘点击事件处理函数
+	// 托盘点击事件处理函数（仅 Windows/macOS 支持）
 	var trayClickFn = func(menu systray.IMenu) {
 		if menu == nil {
 			return
 		}
-
-		// 取核心版本 / 运行状态 / 面板地址都可能阻塞（前者要 fork 核心，后者要枚举进程），
-		// 一律在锁外算好，锁内只做菜单写操作
-		coreTitle := fmt.Sprintf("%s %s", CoreShowName, getCoreVersion())
-		var statusText string
-		if isCoreRunning() {
-			statusText = I.TranSys("tray.core_status.running", nil)
-		} else {
-			statusText = I.TranSys("tray.core_status.stopped", nil)
-		}
-		restartTitle := fmt.Sprintf("%s [%s]", I.TranSys("tray.restart_core", nil), statusText)
-		dashCfg := getCoreConfig()
-
-		// 菜单状态更新与 updateTrayMenu 共用同一把锁；ShowMenu 必须在锁外调用，
-		// 它会阻塞到菜单关闭，持锁会连带卡住所有配置变更路径
-		func() {
-			trayMenuMutex.Lock()
-			defer trayMenuMutex.Unlock()
-
-			trayMenu.Core.SetTitle(coreTitle)
-			trayMenu.RestartCore.SetTitle(restartTitle)
-
-			// 判断是否展示外部控制面板菜单项
-			if dashCfg.ApiEnabled {
-				trayMenu.Dashboard.Menu.Show()
-				// 判断是否展示本地控制面板菜单项
-				if dashCfg.ExternalUiAddr != "" {
-					trayMenu.Dashboard.Local.Show()
-				} else {
-					trayMenu.Dashboard.Local.Hide()
-				}
-			} else {
-				trayMenu.Dashboard.Menu.Hide()
-			}
-		}()
-
+		refreshTrayRuntime()
 		if err := menu.ShowMenu(); err != nil {
 			log.Println("Failed to show menu:", err)
 		}
 	}
-	// 左键点击托盘时显示菜单
-	systray.SetOnClick(trayClickFn)
-	// 右键点击托盘
-	systray.SetOnRClick(trayClickFn)
+	if trayClickSupported() {
+		// 左键/右键点击托盘时刷新并显示菜单
+		systray.SetOnClick(trayClickFn)
+		systray.SetOnRClick(trayClickFn)
+	} else {
+		// Linux 的 StatusNotifierItem 宿主会自行读取并弹出 DBus 菜单，
+		// 库的右键回调在 Linux 上是空实现，左键回调传入的 IMenu 为 nil。
+		// 菜单内容改由核心状态变化事件驱动刷新。
+	}
+	trayRuntimeReady.Store(true)
+	refreshTrayRuntime()
+	go trayRuntimeWorker()
+}
+
+// refreshTrayRuntime 刷新托盘里随核心状态变化的动态内容：
+// 核心版本、运行状态、外部控制面板菜单的可见性。
+// 取核心版本/运行状态可能阻塞，先在锁外算好，锁内只做菜单写操作。
+func refreshTrayRuntime() {
+	coreTitle := fmt.Sprintf("%s %s", CoreShowName, getCoreVersion())
+	statusText := I.TranSys("tray.core_status.stopped", nil)
+	if isCoreRunning() {
+		statusText = I.TranSys("tray.core_status.running", nil)
+	}
+	restartTitle := fmt.Sprintf("%s [%s]", I.TranSys("tray.restart_core", nil), statusText)
+	dashCfg := getCoreConfig()
+	dashVisible := dashCfg.ApiEnabled
+	localVisible := dashCfg.ApiEnabled && dashCfg.ExternalUiAddr != ""
+
+	trayMenuMutex.Lock()
+	defer trayMenuMutex.Unlock()
+
+	st := &trayRuntimeState
+	if !st.initialized || st.coreTitle != coreTitle {
+		trayMenu.Core.SetTitle(coreTitle)
+		st.coreTitle = coreTitle
+	}
+	if !st.initialized || st.restartTitle != restartTitle {
+		trayMenu.RestartCore.SetTitle(restartTitle)
+		st.restartTitle = restartTitle
+	}
+	if !st.initialized || st.dashVisible != dashVisible {
+		if dashVisible {
+			trayMenu.Dashboard.Menu.Show()
+		} else {
+			trayMenu.Dashboard.Menu.Hide()
+		}
+		st.dashVisible = dashVisible
+	}
+	if !st.initialized || st.localVisible != localVisible {
+		if localVisible {
+			trayMenu.Dashboard.Local.Show()
+		} else {
+			trayMenu.Dashboard.Local.Hide()
+		}
+		st.localVisible = localVisible
+	}
+	st.initialized = true
+}
+
+// notifyTrayRuntimeChanged 在核心状态/配置变化后请求刷新托盘动态内容。
+// 由核心启动、停止、异常退出和菜单配置更新路径调用；托盘尚未就绪时忽略。
+// 只投递一个非阻塞信号，实际刷新由 trayRuntimeWorker 串行执行，
+// 避免多次快速变化产生乱序的菜单写入。
+func notifyTrayRuntimeChanged() {
+	if !trayRuntimeReady.Load() || appExiting.Load() {
+		return
+	}
+	select {
+	case trayRefreshCh <- struct{}{}:
+	default:
+	}
+}
+
+// trayRuntimeWorker 串行处理 core.go 发来的刷新请求。
+func trayRuntimeWorker() {
+	for range trayRefreshCh {
+		if appExiting.Load() {
+			return
+		}
+		refreshTrayRuntime()
+	}
 }
 
 func onExit() {
@@ -375,6 +469,8 @@ func updateTrayMenu(appConfig *AppConfig) {
 	// 锁只护菜单状态，不涉及任何 I/O：调用方可能正持着 appConfigMutex，
 	// 在这里做慢操作会把整条配置链路一起拖住
 	trayMenuMutex.Lock()
+	// 先解锁再投递刷新请求（defer 后进先出），锁内只改菜单状态
+	defer notifyTrayRuntimeChanged()
 	defer trayMenuMutex.Unlock()
 
 	trayMenu.ProxyMode.Menu.SetTitle(fmt.Sprintf(

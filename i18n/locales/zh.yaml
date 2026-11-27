@@ -15,6 +15,10 @@ msg:
         missing_port: "配置文件中缺少 [mixed-port] 或 [port] 属性"
         write_running_failed: "写入运行配置失败：{{.Error}}"
         tun_without_admin: "TUN 模式需要管理员权限，请以管理员身份运行 Gohomo"
+        tun_permission_tool_missing: "找不到 setcap 或 pkexec，请安装 libcap2-bin 与 polkit 后重试。也可以手动执行：\n{{.Command}}"
+        tun_permission_failed: "给核心授予权限失败：{{.Error}}"
+        tun_permission_still_missing: "授权命令已执行，但核心仍未获得 CAP_NET_ADMIN。请确认程序目录所在的文件系统支持扩展属性，且没有被 AppArmor/SELinux 拦截。"
+        tun_restart_failed: "以管理员身份重新启动失败：{{.Error}}"
   # 订阅
   subscription:
     bad_url: "订阅地址无效：{{.Error}}"
@@ -38,6 +42,9 @@ msg:
   info:
     no_update: "您使用的是最新版本。"
     update_available: "新版本可用：{{.Version}}\n是否前往下载？"
+    tun_grant_permission: "TUN 模式需要核心具备网络管理权限（CAP_NET_ADMIN）。\n\n是否现在给核心授权？系统会弹出管理员认证窗口，只需授权一次。"
+    tun_restart_as_admin: "TUN 模式需要管理员权限。\n\n是否以管理员身份重新启动 Gohomo？系统会弹出 UAC 确认窗口。"
+    tun_permission_fallback: "尚未获得 TUN 所需的权限，本次运行已临时改用系统代理。你可以随时在托盘菜单中重新开启 TUN 并按提示完成授权。"
     about: |-
       名称: {{.Name}}
       描述: {{.Description}}
@@ -87,6 +94,7 @@ tray:
       work_dir: "工作目录"
       powershell: "PowerShell"
       cmd: "命令提示符"
+      terminal: "终端"
   more:
     title: "更多"
     options:
