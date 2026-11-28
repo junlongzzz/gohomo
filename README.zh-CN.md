@@ -33,21 +33,23 @@
 
 | 配置项                | 类型            | 说明                                                               | 默认值       | 托盘可改   |
 |--------------------|---------------|------------------------------------------------------------------|-----------|--------|
+| `subscriptions`    | array(map)    | 订阅列表，用于自动获取核心配置，详见 [订阅配置](./docs/subscription.md)                | `[]`      | 切换启用 |
 | `auto-start`       | bool          | 是否开机自动启动程序                                                       | `false`   | 是    |
 | `proxy-by-pass`    | array(string) | 不走代理（直连）的地址列表，仅在系统代理模式下生效                                        | 常见私有 IP 段 | 否    |
 | `proxy-mode`       | string        | 代理模式：`close` 关闭、`system` 系统代理、`tun` TUN 模式（需管理员权限）                 | `system`  | 是    |
 | `core-log-enabled` | bool          | 是否将核心的运行日志写入文件                                                   | `false`   | 是    |
 | `core-run-mode`    | string        | 核心运行模式：`rule` 规则、`global` 全局、`direct` 直连                           | `rule`    | 是    |
-| `core-override`    | map           | 核心配置覆写，可自定义或覆盖 `Mihomo` 任意配置项，详见 [覆写规则](./docs/core-override.md) | `{}`      | 否    |
-| `subscriptions`    | array(map)    | 订阅列表，用于自动获取核心配置，详见 [订阅配置](./docs/subscription.md)                | `[]`      | 切换启用 |
+| `core-override`    | map           | 核心配置覆写（内联），可自定义或覆盖 `Mihomo` 任意配置项，详见 [覆写规则](./docs/core-override.md) | `{}`      | 编辑覆写    |
 
 程序设置的改动立即生效。核心配置（文件）的改动需要点一次 **重启核心**。
+
+核心覆写推荐写在独立的 `data/config.override.yaml` 中：可直接粘贴 Mihomo 配置原文，无需缩进，保存后自动重启核心。它与 `core-override` 同时存在时以文件为准，可用托盘的 **编辑覆写** 打开。
 
 ## ⚠️ 注意事项
 
 - **TUN 模式** 需要以管理员身份运行程序。
 - 启用订阅后，`data/config.yaml` 由订阅自动维护，手工修改会在下次更新时被覆盖。需要长期保留的调整请用
-  `core-override`，打开该文件时程序也会先提示。详见 [订阅配置](./docs/subscription.md)。
+  `data/config.override.yaml`（或 `core-override`），打开该文件时程序也会先提示。详见 [订阅配置](./docs/subscription.md)。
 
 ---
 

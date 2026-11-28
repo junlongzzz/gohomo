@@ -34,6 +34,10 @@ type AppConfig struct {
 	CoreLogEnabled bool                 `yaml:"core-log-enabled" mapstructure:"core-log-enabled"` // 是否启用记录核心日志
 	CoreRunMode    string               `yaml:"core-run-mode" mapstructure:"core-run-mode"`       // 运行模式 rule-规则 global-全局 direct-直连
 	CoreOverride   map[string]any       `yaml:"core-override" mapstructure:"core-override"`       // 核心覆盖配置
+	// CoreOverrideFile 独立覆写文件 config.override.yaml 的内容。
+	// yaml:"-" 保证它永远不会被写回 gohomo.yaml；但它是配置快照的一部分，
+	// 参与 reloadFromDisk / diffApply 的 DeepEqual 比较，因此文件变化能被自动感知
+	CoreOverrideFile map[string]any `yaml:"-" mapstructure:"-"` // 独立覆写文件内容
 }
 
 // SubscriptionConfig 一份订阅配置。多个订阅中最多启用一个（normalizeAppConfig 保证），
@@ -156,6 +160,9 @@ func initAppConfig() {
 	// 设置通知展示程序名称
 	beeep.AppName = AppName
 
+	// 覆写文件路径必须先于任何一次 parseAppConfig 初始化
+	initCoreOverridePath()
+
 	appConfigPath = filepath.Join(dataDir, "gohomo.yaml")
 	if !isFileExist(appConfigPath) {
 		// 不存在则写入一份默认配置作为模板，方便用户照着改
@@ -220,6 +227,23 @@ func parseAppConfig() (*AppConfig, error) {
 	// 这两块因此改从原始 YAML 重新取，其余字段仍交给 viper（它提供了默认值与环境变量等能力）
 	if err := restoreCaseSensitiveFields(cfg); err != nil {
 		log.Println("Failed to restore case-sensitive app config fields, using viper values:", err)
+	}
+
+	// 独立覆写文件（可选）。读取失败时保留上一份生效内容：
+	// 编辑过程中的半成品不应该把已经生效的覆写清掉；启动阶段还没有上一份，视为无覆写
+	if fileOverride, err := readCoreOverrideFile(); err != nil {
+		log.Println("Failed to load core override file, keeping previous override:", err)
+		if current := getAppConfig(); current != nil {
+			cfg.CoreOverrideFile = current.CoreOverrideFile
+		}
+	} else {
+		cfg.CoreOverrideFile = fileOverride
+		if len(fileOverride) > 0 {
+			log.Println("Core override file loaded:", coreOverrideFilePath)
+		}
+	}
+	if len(cfg.CoreOverride) > 0 && len(cfg.CoreOverrideFile) > 0 {
+		log.Println("Both core-override and config.override.yaml are set; the file takes precedence on duplicate keys")
 	}
 
 	normalizeAppConfig(cfg)
@@ -753,7 +777,7 @@ func applyAppConfig(newCfg *AppConfig, reportErrors bool) {
 
 // diffApply 按字段差异应用生效
 // 关键优化：close↔system 切换不重启核心，只调系统代理；
-// 仅在 CoreRunMode / CoreOverride 变化、或切换 TUN 模式时才必须重启核心
+// 仅在 CoreRunMode / CoreOverride（含独立覆写文件）、或切换 TUN 模式时才必须重启核心
 func diffApply(old, new *AppConfig, notify bool) {
 	if old.AutoStart != new.AutoStart {
 		if err := setAutoStart(new.AutoStart); err != nil {
@@ -780,9 +804,12 @@ func diffApply(old, new *AppConfig, notify bool) {
 	reportErrors := subscriptionEnabledChanged
 	subscriptionEnabledChanged = false
 
-	// CoreRunMode/CoreOverride 改了 → 必须重启核心；TUN 是核心的 feature，所以切换 TUN 也要重启
+	// CoreRunMode/CoreOverride 改了 → 必须重启核心；TUN 是核心的 feature，所以切换 TUN 也要重启。
+	// CoreOverrideFile 来自 config.override.yaml，同样参与比较：用户保存文件后 reloadFromDisk
+	// 会把它读进新快照，这里据此重启核心，不需要单独的 reload 路径
 	coreRestart := old.CoreRunMode != new.CoreRunMode ||
 		!reflect.DeepEqual(old.CoreOverride, new.CoreOverride) ||
+		!reflect.DeepEqual(old.CoreOverrideFile, new.CoreOverrideFile) ||
 		(old.ProxyMode == ProxyModeTun) != (new.ProxyMode == ProxyModeTun)
 	if coreRestart {
 		applyCoreConfigChange(new, notify)
@@ -868,10 +895,12 @@ func refreshSystemProxy(cfg *AppConfig) {
 	}
 }
 
-func watchAppConfig() {
+// watchConfigFiles 监听 gohomo.yaml 与 config.override.yaml。
+// 两者是同一份配置快照的两个输入：任一保存后都重新解析、比较，由 diffApply 决定是否重启核心
+func watchConfigFiles() {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
-		log.Println("Failed to watch app config:", err)
+		log.Println("Failed to watch config files:", err)
 		return
 	}
 
@@ -884,10 +913,18 @@ func watchAppConfig() {
 	//     "先删后建"的保存方式会正好触发这条路径；
 	//   - 它只在 Write/Create 时回调，若回调再按 Write 过滤会漏掉编辑器 rename 覆盖
 	//     产生的 Create，所以这里自己收全部相关事件，不依赖它的语义。
-	if err = watcher.Add(filepath.Dir(appConfigPath)); err != nil {
-		log.Println("Failed to watch app config:", err)
-		_ = watcher.Close()
-		return
+	// 两个文件目前同在 data 目录，按目录去重后通常只注册一次；
+	// 这样将来覆写文件挪到别的目录也不会静默漏听
+	watchedDirs := make(map[string]struct{}, 2)
+	for _, path := range []string{appConfigPath, coreOverrideFilePath} {
+		watchedDirs[filepath.Dir(path)] = struct{}{}
+	}
+	for dir := range watchedDirs {
+		if err = watcher.Add(dir); err != nil {
+			log.Println("Failed to watch config files:", err)
+			_ = watcher.Close()
+			return
+		}
 	}
 
 	go func() {
@@ -903,15 +940,21 @@ func watchAppConfig() {
 			debounceTimer = time.AfterFunc(500*time.Millisecond, reloadFromDisk)
 		}
 
-		configPath := filepath.Clean(appConfigPath)
+		watchedPaths := []string{filepath.Clean(appConfigPath), filepath.Clean(coreOverrideFilePath)}
 		// Windows 路径不区分大小写，事件名与配置路径可能仅大小写不同；
 		// Linux/macOS 必须保持大小写敏感比较，否则会误匹配同目录下的另一个文件
 		matchesConfig := func(name string) bool {
 			name = filepath.Clean(name)
-			if runtime.GOOS == "windows" {
-				return strings.EqualFold(name, configPath)
+			for _, path := range watchedPaths {
+				if runtime.GOOS == "windows" {
+					if strings.EqualFold(name, path) {
+						return true
+					}
+				} else if name == path {
+					return true
+				}
 			}
-			return name == configPath
+			return false
 		}
 		for {
 			select {
@@ -933,15 +976,16 @@ func watchAppConfig() {
 				if !ok {
 					return
 				}
-				log.Println("App config watcher error:", err)
+				log.Println("Config watcher error:", err)
 			}
 		}
 	}()
 }
 
-// reloadFromDisk fsnotify 防抖触发：重读 yaml 跟内存对比，不同就走 applyAppConfig
+// reloadFromDisk fsnotify 防抖触发：重读 gohomo.yaml 与 config.override.yaml，
+// 跟内存快照对比，不同就走 applyAppConfig。
 // 程序自己写盘（changeAppConfig）也会触发 fsnotify，但 reload 后跟内存一致会被 DeepEqual 跳过
-// 所以本函数只服务"用户外部编辑 yaml"的场景
+// 所以本函数只服务"用户外部编辑配置文件"的场景
 func reloadFromDisk() {
 	appConfigMutex.Lock()
 	defer appConfigMutex.Unlock()
@@ -1029,11 +1073,13 @@ func needsConfigRewrite() bool {
 		}
 	}
 
-	// 获取结构体 mapstructure tag 作为合法 key 集合
+	// 获取结构体 mapstructure tag 作为合法 key 集合。
+	// "-" 是仅存在于内存的字段（如来自 config.override.yaml 的 CoreOverrideFile），
+	// 不属于 gohomo.yaml 的合法 key，不能参与比对
 	structFields := make(map[string]struct{})
 	t := reflect.TypeOf(AppConfig{})
 	for i := range t.NumField() {
-		if tag, ok := t.Field(i).Tag.Lookup("mapstructure"); ok && tag != "" {
+		if tag, ok := t.Field(i).Tag.Lookup("mapstructure"); ok && tag != "" && tag != "-" {
 			structFields[tag] = struct{}{}
 		}
 	}

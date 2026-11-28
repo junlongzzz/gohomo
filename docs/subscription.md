@@ -61,7 +61,8 @@ subscriptions:
 
 - 订阅内容写入 `data/config.yaml`（核心实际读取的配置文件），订阅启用时会**覆盖**该文件。
 - 程序不做备份：「不使用订阅」只是停止接管，文件里当前是什么就继续用什么，不会还原、也不会删除。
-- 因此**订阅启用期间不要手工编辑 `data/config.yaml`**，它会在下次更新时被覆盖。需要个性化调整请使用 [`core-override`](./core-override.md)，它的覆写会在订阅内容之上生效。
+- 因此**订阅启用期间不要手工编辑 `data/config.yaml`**，它会在下次更新时被覆盖。需要个性化调整请使用独立的
+  `data/config.override.yaml`（推荐，可直接粘贴配置原文）或 [`core-override`](./core-override.md)，覆写会在订阅内容之上生效。
 - 订阅启用期间打开托盘的 **编辑配置** 会先给出提示（确认后才打开）——它指向的正是这个会被覆盖的文件，查看可以，改动会丢。
 
 Back to [README](../README.zh-CN.md)

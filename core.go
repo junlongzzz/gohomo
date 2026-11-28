@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -237,15 +238,21 @@ func initCore() bool {
 // 由 loadCoreConfig 在真正启动前判断
 func buildCoreConfig(baseConfig map[string]any, tempAppConfig *AppConfig) (map[string]any, *CoreConfig, error) {
 	mergedConfig := deepMerge(baseConfig, tempAppConfig.CoreOverride)
+	// 独立覆写文件 config.override.yaml 后合并：同名键以文件为准。
+	// 两层都支持 ! / + / <> 语义，并按顺序逐层作用
+	mergedConfig = deepMerge(mergedConfig, tempAppConfig.CoreOverrideFile)
 	// 覆写运行模式
 	mergedConfig["mode"] = tempAppConfig.CoreRunMode
 	// 覆写tun配置
-	tun, ok := mergedConfig["tun"].(map[string]any)
-	if !ok {
+	tun, _ := mergedConfig["tun"].(map[string]any)
+	// 设置是否启用tun。必须先拷贝：覆写使用 `tun!` 时 mergedConfig["tun"]
+	// 会直接引用配置快照里的 map，就地写入会污染快照（影响后续 DeepEqual 判断，
+	// 甚至让程序把 enable 写回用户的覆写内容）
+	tun = maps.Clone(tun)
+	if tun == nil {
 		// 不存在 or 类型不对 → 新建
 		tun = make(map[string]any)
 	}
-	// 设置是否启用tun
 	tunEnabled := tempAppConfig.ProxyMode == ProxyModeTun
 	tun["enable"] = tunEnabled
 	mergedConfig["tun"] = tun

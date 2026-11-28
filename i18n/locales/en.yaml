@@ -37,7 +37,7 @@ msg:
     write_failed: "Failed to write the core config: {{.Error}}"
     unusable: "The subscription content cannot be used as a core config, the previous config was kept: {{.Error}}"
     updated: "Subscription [{{.Name}}] updated"
-    edit_warning: "This config is maintained automatically by subscription [{{.Name}}]; manual edits will be overwritten the next time the subscription updates.\n\nFor changes you want to keep, use \"core-override\" instead.\n\nOpen the file anyway?"
+    edit_warning: "This config is maintained automatically by subscription [{{.Name}}]; manual edits will be overwritten the next time the subscription updates.\n\nFor changes you want to keep, use data/config.override.yaml (or the inline core-override in gohomo.yaml).\n\nOpen the file anyway?"
   # 提示消息
   info:
     no_update: "You are using the latest version."
@@ -88,6 +88,7 @@ tray:
       yacd_ui: "YACD UI"
       zash_ui: "zashboard UI"
   app_config: "App Config"
+  edit_override: "Edit Override"
   open:
     title: "Open"
     options:

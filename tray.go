@@ -89,8 +89,8 @@ var (
 
 // 初始化系统托盘
 func initSystray() {
-	// 监听应用配置变化，放在此处是避免在初始化核心时就触发配置变化
-	watchAppConfig()
+	// 监听 gohomo.yaml 与 config.override.yaml 的变化，放在此处是避免在初始化核心时就触发配置变化
+	watchConfigFiles()
 	systray.Run(onReady, onExit)
 }
 
@@ -226,6 +226,19 @@ func onReady() {
 				}
 			}
 			_ = shellOpen(currentCoreConfigPath())
+		}()
+	})
+
+	// 与「编辑配置」成对：一个打开核心配置主体，一个打开叠加在上面的覆写文件
+	systray.AddMenuItem(I.TranSys("tray.edit_override", nil), "").Click(func() {
+		// 首次打开时创建一份纯注释模板；写入失败才提示，成功就直接交给系统打开。
+		// 必须异步：与「编辑配置」一样，避免文件系统操作卡住托盘消息泵
+		go func() {
+			if err := ensureCoreOverrideFile(); err != nil {
+				messageBoxAlert(AppName, fmt.Sprint(err))
+				return
+			}
+			_ = shellOpen(coreOverrideFilePath)
 		}()
 	})
 

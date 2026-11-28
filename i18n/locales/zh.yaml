@@ -37,7 +37,7 @@ msg:
     write_failed: "写入核心配置失败：{{.Error}}"
     unusable: "订阅内容无法作为核心配置使用，已保留原配置：{{.Error}}"
     updated: "订阅 [{{.Name}}] 已更新"
-    edit_warning: "当前配置由订阅 [{{.Name}}] 自动维护，手工修改会在下次更新订阅时被覆盖。\n\n如需长期保留的个性化调整，请改用「core-override」。\n\n仍要打开该文件吗？"
+    edit_warning: "当前配置由订阅 [{{.Name}}] 自动维护，手工修改会在下次更新订阅时被覆盖。\n\n如需长期保留的个性化调整，请改用 data/config.override.yaml（或 gohomo.yaml 的 core-override）。\n\n仍要打开该文件吗？"
   # 提示消息
   info:
     no_update: "您使用的是最新版本。"
@@ -88,6 +88,7 @@ tray:
       yacd_ui: "YACD UI"
       zash_ui: "zashboard UI"
   app_config: "程序设置"
+  edit_override: "编辑覆写"
   open:
     title: "打开"
     options:
