@@ -23,12 +23,12 @@ const coreOverrideFileName = "config.override.yaml"
 const coreOverrideFileTemplate = `# 核心配置覆写（可选）
 # 本文件内容会深度合并进核心配置 data/config.yaml；
 # 可以直接粘贴 Mihomo 配置原文，无需缩进。
-# 与 gohomo.yaml 的 core-override 同时存在时，本文件优先（同名键）。
+# 旧版 gohomo.yaml 的内联 core-override 已废弃并会自动迁移到本文件；迁移后以本文件为准。
 # 保存后程序会自动重启核心使其生效。
 #
 # Core config override (optional).
 # Contents are deep-merged into the core config; paste Mihomo config as-is, no indentation needed.
-# Takes precedence over the inline core-override in gohomo.yaml on duplicate keys.
+# Legacy inline core-override in gohomo.yaml is deprecated and migrated here automatically.
 # The core restarts automatically after saving.
 #
 # 示例 / Example:

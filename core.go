@@ -765,6 +765,15 @@ func getRunningCoreVersion() (string, bool) {
 	if pid <= 0 {
 		return "", false
 	}
+	// Windows 没有 Linux /proc/<pid>/exe 那样指向启动时旧 inode 的路径：
+	// 核心文件被“重命名旧文件 → 写入新文件”替换后，process.Exe() 返回的路径
+	// 会指向磁盘上的新文件，继续探测会把新版本误当成运行版本。优先使用启动时
+	// 记录的版本，才能正确识别“磁盘已更新、运行中仍是旧版本”。
+	if runtime.GOOS == "windows" {
+		if v, ok := getCoreStartVersion(pid); ok {
+			return v, true
+		}
+	}
 	if exePath, err := coreProcessExecutable(pid); err == nil && exePath != "" {
 		if sameFiles(exePath, corePath) {
 			if v, ok := getCoreFileVersion(); ok {
