@@ -53,6 +53,42 @@ type TrayMenu struct {
 		CoreLog     *systray.MenuItem
 		CheckUpdate *systray.MenuItem
 	}
+
+	Language struct {
+		Menu  *systray.MenuItem
+		Auto  *systray.MenuItem
+		Items map[string]*systray.MenuItem // 语言代码 → 复选框菜单项
+	}
+}
+
+// localizedTrayItem 记录需要随语言切换更新标题的菜单项及其翻译 key
+type localizedTrayItem struct {
+	item *systray.MenuItem
+	id   string
+}
+
+// localizedTrayItems 由 addMenuItemT / addSubMenuItemT / addSubMenuItemCheckboxT 自动登记，
+// 切换语言时统一重新 SetTitle。只在 onReady 构建菜单期间写入
+var localizedTrayItems []localizedTrayItem
+
+func registerLocalizedItem(item *systray.MenuItem, id string) *systray.MenuItem {
+	localizedTrayItems = append(localizedTrayItems, localizedTrayItem{item: item, id: id})
+	return item
+}
+
+// addMenuItemT 创建带翻译的根菜单项并登记到语言刷新列表
+func addMenuItemT(id string) *systray.MenuItem {
+	return registerLocalizedItem(systray.AddMenuItem(I.TranSys(id, nil), ""), id)
+}
+
+// addSubMenuItemT 创建带翻译的子菜单项并登记到语言刷新列表
+func addSubMenuItemT(parent *systray.MenuItem, id string) *systray.MenuItem {
+	return registerLocalizedItem(parent.AddSubMenuItem(I.TranSys(id, nil), ""), id)
+}
+
+// addSubMenuItemCheckboxT 创建带翻译的复选子菜单项并登记到语言刷新列表
+func addSubMenuItemCheckboxT(parent *systray.MenuItem, id string) *systray.MenuItem {
+	return registerLocalizedItem(parent.AddSubMenuItemCheckbox(I.TranSys(id, nil), "", false), id)
 }
 
 var (
@@ -89,6 +125,7 @@ var (
 		localVisible    bool
 		iconMode        string // 当前托盘图标对应的代理模式
 		iconInitialized bool
+		language        string // 上次渲染菜单时使用的语言配置
 	}
 )
 
@@ -209,9 +246,9 @@ func onReady() {
 	})
 
 	trayMenu.ProxyMode.Menu = systray.AddMenuItem(I.TranSys("tray.proxy_mode.title", nil), "")
-	trayMenu.ProxyMode.Close = trayMenu.ProxyMode.Menu.AddSubMenuItemCheckbox(I.TranSys("tray.proxy_mode.options.close", nil), "", false)
-	trayMenu.ProxyMode.System = trayMenu.ProxyMode.Menu.AddSubMenuItemCheckbox(I.TranSys("tray.proxy_mode.options.system", nil), "", false)
-	trayMenu.ProxyMode.Tun = trayMenu.ProxyMode.Menu.AddSubMenuItemCheckbox(I.TranSys("tray.proxy_mode.options.tun", nil), "", false)
+	trayMenu.ProxyMode.Close = addSubMenuItemCheckboxT(trayMenu.ProxyMode.Menu, "tray.proxy_mode.options.close")
+	trayMenu.ProxyMode.System = addSubMenuItemCheckboxT(trayMenu.ProxyMode.Menu, "tray.proxy_mode.options.system")
+	trayMenu.ProxyMode.Tun = addSubMenuItemCheckboxT(trayMenu.ProxyMode.Menu, "tray.proxy_mode.options.tun")
 	trayMenu.ProxyMode.Close.Click(func() {
 		go changeAppConfig(WithProxyMode(ProxyModeClose))
 	})
@@ -223,9 +260,9 @@ func onReady() {
 	})
 
 	trayMenu.RunMode.Menu = systray.AddMenuItem(I.TranSys("tray.run_mode.title", nil), "")
-	trayMenu.RunMode.Rule = trayMenu.RunMode.Menu.AddSubMenuItemCheckbox(I.TranSys("tray.run_mode.options.rule", nil), "", false)
-	trayMenu.RunMode.Global = trayMenu.RunMode.Menu.AddSubMenuItemCheckbox(I.TranSys("tray.run_mode.options.global", nil), "", false)
-	trayMenu.RunMode.Direct = trayMenu.RunMode.Menu.AddSubMenuItemCheckbox(I.TranSys("tray.run_mode.options.direct", nil), "", false)
+	trayMenu.RunMode.Rule = addSubMenuItemCheckboxT(trayMenu.RunMode.Menu, "tray.run_mode.options.rule")
+	trayMenu.RunMode.Global = addSubMenuItemCheckboxT(trayMenu.RunMode.Menu, "tray.run_mode.options.global")
+	trayMenu.RunMode.Direct = addSubMenuItemCheckboxT(trayMenu.RunMode.Menu, "tray.run_mode.options.direct")
 	trayMenu.RunMode.Rule.Click(func() {
 		go changeAppConfig(WithCoreRunMode(CoreRunModeRule))
 	})
@@ -254,7 +291,7 @@ func onReady() {
 	// 顺序即创建顺序：更新订阅（动作）置顶、不使用订阅、随后是按配置动态伸缩的订阅列表。
 	// 标题在 updateTrayMenu 中补上当前启用的订阅名（与代理模式 / 运行模式一致）
 	trayMenu.Subscription.Menu = systray.AddMenuItem(I.TranSys("tray.subscription.title", nil), "")
-	trayMenu.Subscription.Update = trayMenu.Subscription.Menu.AddSubMenuItem(I.TranSys("tray.subscription.update", nil), "")
+	trayMenu.Subscription.Update = addSubMenuItemT(trayMenu.Subscription.Menu, "tray.subscription.update")
 	trayMenu.Subscription.Update.Click(func() {
 		// 先置位再同步 Disable：之后任何一次 updateTrayMenu（包括本 goroutine 结束时那次）
 		// 都会据此保持置灰，直到这次下载真正结束
@@ -273,7 +310,7 @@ func onReady() {
 			refreshSubscription(true)
 		}()
 	})
-	trayMenu.Subscription.None = trayMenu.Subscription.Menu.AddSubMenuItemCheckbox(I.TranSys("tray.subscription.none", nil), "", false)
+	trayMenu.Subscription.None = addSubMenuItemCheckboxT(trayMenu.Subscription.Menu, "tray.subscription.none")
 	trayMenu.Subscription.None.Click(func() {
 		go changeAppConfig(WithEnabledSubscription(""))
 	})
@@ -298,7 +335,7 @@ func onReady() {
 	})
 
 	// 与「编辑核心配置」成对：一个打开核心配置主体，一个打开叠加在上面的覆写文件
-	systray.AddMenuItem(I.TranSys("tray.edit_override", nil), "").Click(func() {
+	addMenuItemT("tray.edit_override").Click(func() {
 		// 首次打开时创建一份纯注释模板；写入失败才提示，成功就直接交给系统打开。
 		// 必须异步：与「编辑核心配置」一样，避免文件系统操作卡住托盘消息泵
 		go func() {
@@ -310,18 +347,18 @@ func onReady() {
 		}()
 	})
 
-	trayMenu.Dashboard.Menu = systray.AddMenuItem(I.TranSys("tray.core_dashboard.title", nil), "")
-	trayMenu.Dashboard.Local = trayMenu.Dashboard.Menu.AddSubMenuItem(I.TranSys("tray.core_dashboard.options.local_ui", nil), "")
+	trayMenu.Dashboard.Menu = addMenuItemT("tray.core_dashboard.title")
+	trayMenu.Dashboard.Local = addSubMenuItemT(trayMenu.Dashboard.Menu, "tray.core_dashboard.options.local_ui")
 	trayMenu.Dashboard.Local.Click(func() {
 		_ = shellOpen(getCoreConfig().ExternalUiAddr)
 	})
-	trayMenu.Dashboard.Menu.AddSubMenuItem(I.TranSys("tray.core_dashboard.options.official_ui", nil), "").Click(func() {
+	addSubMenuItemT(trayMenu.Dashboard.Menu, "tray.core_dashboard.options.official_ui").Click(func() {
 		_ = shellOpen(getCoreConfig().OfficialUiAddr)
 	})
-	trayMenu.Dashboard.Menu.AddSubMenuItem(I.TranSys("tray.core_dashboard.options.yacd_ui", nil), "").Click(func() {
+	addSubMenuItemT(trayMenu.Dashboard.Menu, "tray.core_dashboard.options.yacd_ui").Click(func() {
 		_ = shellOpen(getCoreConfig().YACDUiAddr)
 	})
-	trayMenu.Dashboard.Menu.AddSubMenuItem(I.TranSys("tray.core_dashboard.options.zash_ui", nil), "").Click(func() {
+	addSubMenuItemT(trayMenu.Dashboard.Menu, "tray.core_dashboard.options.zash_ui").Click(func() {
 		_ = shellOpen(getCoreConfig().ZashBoardUiAddr)
 	})
 
@@ -329,21 +366,21 @@ func onReady() {
 	systray.AddSeparator()
 
 	// 程序设置：Gohomo 自身配置，与上方核心配置/控制面板分属两层
-	systray.AddMenuItem(I.TranSys("tray.app_config", nil), "").Click(func() {
+	addMenuItemT("tray.app_config").Click(func() {
 		// 打开配置文件
 		_ = shellOpen(appConfigPath)
 	})
 
-	workDirMenu := systray.AddMenuItem(I.TranSys("tray.open.title", nil), "")
+	workDirMenu := addMenuItemT("tray.open.title")
 	// 打开本地工作目录
-	workDirMenu.AddSubMenuItem(I.TranSys("tray.open.options.work_dir", nil), "").Click(func() {
+	addSubMenuItemT(workDirMenu, "tray.open.options.work_dir").Click(func() {
 		_ = shellOpen(workDir)
 	})
 
 	// 平台相关的终端入口：Windows 是 PowerShell/cmd，Linux 自动探测终端模拟器
 	for _, terminal := range terminalCommands() {
 		terminal := terminal
-		workDirMenu.AddSubMenuItem(I.TranSys(terminal.LabelKey, nil), "").Click(func() {
+		addSubMenuItemT(workDirMenu, terminal.LabelKey).Click(func() {
 			// 不阻塞托盘/DBus 回调：终端启动失败时的探测与回退都在后台完成
 			go func() {
 				if err := openTerminalCommand(terminal, workDir); err != nil {
@@ -353,19 +390,35 @@ func onReady() {
 		})
 	}
 
-	moreMenu := systray.AddMenuItem(I.TranSys("tray.more.title", nil), "")
+	moreMenu := addMenuItemT("tray.more.title")
 
-	trayMenu.More.AutoStart = moreMenu.AddSubMenuItemCheckbox(I.TranSys("tray.more.options.auto_start", nil), "", false)
+	trayMenu.More.AutoStart = addSubMenuItemCheckboxT(moreMenu, "tray.more.options.auto_start")
 	trayMenu.More.AutoStart.Click(func() {
 		go changeAppConfig(WithAutoStart(!checkedMenuItem(trayMenu.More.AutoStart)))
 	})
 
-	trayMenu.More.CoreLog = moreMenu.AddSubMenuItemCheckbox(I.TranSys("tray.more.options.core_log", nil), "", false)
+	trayMenu.More.CoreLog = addSubMenuItemCheckboxT(moreMenu, "tray.more.options.core_log")
 	trayMenu.More.CoreLog.Click(func() {
 		go changeAppConfig(WithCoreLogEnabled(!checkedMenuItem(trayMenu.More.CoreLog)))
 	})
 
-	trayMenu.More.CheckUpdate = moreMenu.AddSubMenuItem(I.TranSys("tray.more.options.check_update", nil), "")
+	// 语言子菜单：自动检测 + 内嵌 locales 动态生成的语言列表，单选勾选
+	trayMenu.Language.Menu = addSubMenuItemT(moreMenu, "tray.language.title")
+	trayMenu.Language.Auto = addSubMenuItemCheckboxT(trayMenu.Language.Menu, "tray.language.auto")
+	trayMenu.Language.Auto.Click(func() {
+		go changeAppConfig(WithLanguage(LanguageAuto))
+	})
+	trayMenu.Language.Items = make(map[string]*systray.MenuItem)
+	for _, lang := range I.Languages() {
+		code := lang.Code
+		item := trayMenu.Language.Menu.AddSubMenuItemCheckbox(lang.Name, "", false)
+		trayMenu.Language.Items[code] = item
+		item.Click(func() {
+			go changeAppConfig(WithLanguage(code))
+		})
+	}
+
+	trayMenu.More.CheckUpdate = addSubMenuItemT(moreMenu, "tray.more.options.check_update")
 	trayMenu.More.CheckUpdate.Click(func() {
 		disableMenuItem(trayMenu.More.CheckUpdate)
 		go func() {
@@ -374,7 +427,7 @@ func onReady() {
 		}()
 	})
 
-	moreMenu.AddSubMenuItem(I.TranSys("tray.more.options.about", nil), "").Click(func() {
+	addSubMenuItemT(moreMenu, "tray.more.options.about").Click(func() {
 		go func() {
 			versionInfo := getCoreVersionInfo()
 			coreVersionText, _ := versionInfo.displayed()
@@ -399,7 +452,7 @@ func onReady() {
 	// 分割线
 	systray.AddSeparator()
 
-	systray.AddMenuItem(I.TranSys("tray.exit", nil), "").Click(func() { systray.Quit() })
+	addMenuItemT("tray.exit").Click(func() { systray.Quit() })
 
 	updateTrayMenu(getAppConfig())
 
@@ -542,6 +595,16 @@ func updateTrayMenu(appConfig *AppConfig) {
 	defer notifyTrayRuntimeChanged()
 	defer trayMenuMutex.Unlock()
 
+	st := &trayRuntimeState
+	// 语言切换后重新翻译所有已登记的静态菜单项；
+	// 代理模式/运行模式/订阅/核心版本等动态标题由下方逻辑与 refreshTrayRuntime 刷新
+	if st.language != "" && st.language != appConfig.Language {
+		for _, it := range localizedTrayItems {
+			it.item.SetTitle(I.TranSys(it.id, nil))
+		}
+	}
+	st.language = appConfig.Language
+
 	trayMenu.ProxyMode.Menu.SetTitle(fmt.Sprintf(
 		"%s [%s]",
 		I.TranSys("tray.proxy_mode.title", nil),
@@ -593,6 +656,21 @@ func updateTrayMenu(appConfig *AppConfig) {
 		trayMenu.More.CoreLog.Check()
 	} else {
 		trayMenu.More.CoreLog.Uncheck()
+	}
+
+	// 语言选项单选：自动检测或具体语言
+	trayMenu.Language.Auto.Uncheck()
+	for _, item := range trayMenu.Language.Items {
+		item.Uncheck()
+	}
+	if appConfig.Language != LanguageAuto {
+		if item, ok := trayMenu.Language.Items[appConfig.Language]; ok {
+			item.Check()
+		} else {
+			trayMenu.Language.Auto.Check()
+		}
+	} else {
+		trayMenu.Language.Auto.Check()
 	}
 
 	syncSubscriptionMenu(appConfig)

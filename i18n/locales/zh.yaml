@@ -111,4 +111,7 @@ tray:
       core_log: "记录核心日志"
       check_update: "检查更新"
       about: "关于"
+  language:
+    title: "语言"
+    auto: "自动检测"
   exit: "退出"

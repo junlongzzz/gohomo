@@ -421,6 +421,7 @@ proxy-by-pass: []
 proxy-mode: system
 core-log-enabled: false
 core-run-mode: rule
+language: auto
 `)
 	if needsConfigRewrite() {
 		t.Fatal("config without core-override should not require rewrite")
@@ -434,6 +435,7 @@ proxy-by-pass: []
 proxy-mode: system
 core-log-enabled: false
 core-run-mode: rule
+language: auto
 core-override:
   mixed-port: 7895
 `)

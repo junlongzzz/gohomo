@@ -111,4 +111,7 @@ tray:
       core_log: "Log Core Output"
       check_update: "Check for Updates"
       about: "About"
+  language:
+    title: "Language"
+    auto: "Auto Detect"
   exit: "Exit"

@@ -33,6 +33,7 @@ type AppConfig struct {
 	ProxyMode      string               `yaml:"proxy-mode" mapstructure:"proxy-mode"`             // 代理模式 close-关闭 system-系统 tun-tun(需要管理员权限运行)
 	CoreLogEnabled bool                 `yaml:"core-log-enabled" mapstructure:"core-log-enabled"` // 是否启用记录核心日志
 	CoreRunMode    string               `yaml:"core-run-mode" mapstructure:"core-run-mode"`       // 运行模式 rule-规则 global-全局 direct-直连
+	Language       string               `yaml:"language" mapstructure:"language"`                 // 界面语言 auto-跟随系统 或 locales 目录中的语言代码（zh/en）
 	// CoreOverride 是旧版内联在 gohomo.yaml 里的核心覆写，已废弃。
 	// 新配置统一使用独立的 config.override.yaml（CoreOverrideFile）；
 	// 该字段只用于尚未迁移的旧配置，写入时为空则省略
@@ -93,6 +94,12 @@ func WithAutoStart(autoStart bool) AppConfigOption {
 	}
 }
 
+func WithLanguage(language string) AppConfigOption {
+	return func(config *AppConfig) {
+		config.Language = language
+	}
+}
+
 // WithEnabledSubscription 启用指定名称的订阅；name 为空表示停用全部订阅（回退手工 config.yaml）。
 // 必须整体替换切片而非就地改写元素：changeAppConfig 对配置做的是浅拷贝，
 // 就地写在并发读快照时会构成 data race
@@ -146,6 +153,9 @@ const (
 	CoreRunModeRule   = "rule"
 	CoreRunModeGlobal = "global"
 	CoreRunModeDirect = "direct"
+
+	// LanguageAuto 界面语言跟随系统检测
+	LanguageAuto = "auto"
 )
 
 var (
@@ -199,6 +209,11 @@ func initAppConfig() {
 	}
 	appConfig.Store(cfg)
 
+	// 按配置切换界面语言，确保后续核心启动提示与托盘菜单使用选定语言
+	if I != nil {
+		I.SetActiveLanguage(cfg.Language)
+	}
+
 	// 同步开机自启动注册表项
 	if isAutoStartEnabled() != cfg.AutoStart {
 		if err = setAutoStart(cfg.AutoStart); err != nil {
@@ -216,6 +231,7 @@ func defaultAppConfig() *AppConfig {
 		ProxyMode:      ProxyModeSystem,
 		CoreLogEnabled: false,
 		CoreRunMode:    CoreRunModeRule,
+		Language:       LanguageAuto,
 		Subscriptions:  []SubscriptionConfig{},
 	}
 }
@@ -307,7 +323,16 @@ func restoreCaseSensitiveFields(config *AppConfig) error {
 func normalizeAppConfig(config *AppConfig) {
 	config.ProxyMode = strings.ToLower(strings.TrimSpace(config.ProxyMode))
 	config.CoreRunMode = strings.ToLower(strings.TrimSpace(config.CoreRunMode))
+	config.Language = normalizeLanguagePreference(config.Language)
 	normalizeSubscriptions(config)
+}
+
+// normalizeLanguagePreference 规范化语言配置；i18n 未初始化时回退 auto
+func normalizeLanguagePreference(pref string) string {
+	if I == nil {
+		return LanguageAuto
+	}
+	return I.NormalizeLanguagePreference(pref)
 }
 
 // normalizeSubscriptions 清洗订阅列表：去空白、丢弃无 URL 的项、按名称去重，
@@ -788,6 +813,10 @@ func applyAppConfig(newCfg *AppConfig, reportErrors bool) {
 // 关键优化：close↔system 切换不重启核心，只调系统代理；
 // 仅在 CoreRunMode / 覆写（独立覆写文件，或尚未迁移的旧版内联覆写）、或切换 TUN 模式时才必须重启核心
 func diffApply(old, new *AppConfig, notify bool) {
+	if old.Language != new.Language && I != nil {
+		// 先切换 i18n 生效语言，随后 updateTrayMenu 会刷新全部菜单文案
+		I.SetActiveLanguage(new.Language)
+	}
 	if old.AutoStart != new.AutoStart {
 		if err := setAutoStart(new.AutoStart); err != nil {
 			log.Println("Failed to set auto start:", err)

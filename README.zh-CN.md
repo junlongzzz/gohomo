@@ -45,8 +45,9 @@
 | `proxy-mode`       | string        | 代理模式：`close` 关闭、`system` 系统代理、`tun` TUN 模式（需管理员权限）                 | `system`  | 是    |
 | `core-log-enabled` | bool          | 是否将核心的运行日志写入文件                                                   | `false`   | 是    |
 | `core-run-mode`    | string        | 核心运行模式：`rule` 规则、`global` 全局、`direct` 直连                           | `rule`    | 是    |
+| `language`         | string        | 界面语言：`auto` 跟随系统、`zh` 简体中文、`en` English                           | `auto`    | 是    |
 
-程序设置的改动立即生效。核心配置（文件）的改动需要点一次 **重启核心**。
+程序设置的改动立即生效。界面语言可在托盘的 **更多 → 语言** 中切换。核心配置文件的改动需要点一次 **重启核心**。
 
 核心覆写统一写在独立的 `data/config.override.yaml` 中：可直接粘贴 Mihomo 配置原文，无需缩进，保存后自动重启核心。可用托盘的 **编辑配置覆写** 打开，详见 [覆写规则](./docs/core-override.md)。旧版本写在 `gohomo.yaml` 中的 `core-override` 会在启动时自动迁移到该文件。
 
