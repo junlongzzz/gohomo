@@ -73,7 +73,7 @@ func initSubscription() bool {
 	// 首次使用：必须先把配置拉下来，否则核心无配置可启动。
 	// 先清掉上次遗留的临时文件：本函数在托盘就绪前执行，失败没有托盘可点，
 	// 只能靠手动改配置恢复，残留的 .staging 只会让用户困惑
-	_ = os.Remove(subscriptionConfigPath + coreConfigStagingSuffix)
+	_ = os.Remove(coreConfigStagingPath())
 
 	log.Println("Subscription enabled but no local config, reading:", sub.source())
 	decoded, err := fetchSubscriptionWithTimeout(*sub, firstRunSubscriptionTimeout)
@@ -366,6 +366,12 @@ func tryDecodeBase64(content []byte) ([]byte, error) {
 	return nil, errors.New("not base64 encoded")
 }
 
+// coreConfigStagingPath 返回订阅配置原子替换用的临时文件路径。
+// 临时文件统一放在 data/tmp；目标不在 data 目录时退回目标同目录（保证同卷原子替换）
+func coreConfigStagingPath() string {
+	return filepath.Join(tempDirFor(subscriptionConfigPath), filepath.Base(subscriptionConfigPath)+coreConfigStagingSuffix)
+}
+
 // writeCoreConfig 校验后原子落盘核心配置：先写临时文件，再替换正式文件。
 // 内容与磁盘现有一致时返回 changed=false，不做任何写入
 func writeCoreConfig(content []byte) (bool, error) {
@@ -379,12 +385,12 @@ func writeCoreConfig(content []byte) (bool, error) {
 	existing, err := os.ReadFile(subscriptionConfigPath)
 	if err == nil && bytes.Equal(existing, content) {
 		// 顺手清掉可能残留在盘上的临时文件
-		_ = os.Remove(subscriptionConfigPath + coreConfigStagingSuffix)
+		_ = os.Remove(coreConfigStagingPath())
 		return false, nil
 	}
 
-	// 原子替换：同目录临时文件 + Rename，避免写入中途断电/崩溃留下半份配置
-	stagingPath := subscriptionConfigPath + coreConfigStagingSuffix
+	// 原子替换：临时文件 + Rename，避免写入中途断电/崩溃留下半份配置
+	stagingPath := coreConfigStagingPath()
 	if err = os.WriteFile(stagingPath, content, 0644); err != nil {
 		return false, errors.New(I.TranSys("msg.subscription.write_failed", map[string]any{"Error": err}))
 	}

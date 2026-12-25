@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -22,8 +23,12 @@ const regKeyAutoStart = `SOFTWARE\Microsoft\Windows\CurrentVersion\Run`
 // bypassSeparator 是 WinINET 代理例外列表使用的分隔符。
 const bypassSeparator = ";"
 
-//go:embed static/icon.ico
-var trayIcon []byte // 托盘图标（Windows 使用 ICO）
+//go:embed static/icon-close.ico
+var trayIcon []byte // 托盘图标：代理关闭（原始青色，Windows 使用 ICO）
+//go:embed static/icon-system.ico
+var trayIconSystem []byte // 托盘图标：系统代理（玫红）
+//go:embed static/icon-tun.ico
+var trayIconTun []byte // 托盘图标：TUN 模式（琥珀）
 
 // defaultBypassHosts 是 Windows 下默认的直连地址列表。
 var defaultBypassHosts = []string{
@@ -168,7 +173,12 @@ func messageBox(title, content string, confirm bool) bool {
 
 // execCommand 创建不显示控制台窗口的控制台子进程。
 func execCommand(name string, arg ...string) *exec.Cmd {
-	cmd := exec.Command(name, arg...)
+	return execCommandContext(context.Background(), name, arg...)
+}
+
+// execCommandContext 与 execCommand 相同，但支持超时/取消。
+func execCommandContext(ctx context.Context, name string, arg ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, arg...)
 	cmd.SysProcAttr = &windows.SysProcAttr{
 		// CREATE_NO_WINDOW: 控制台子进程不分配可见的 conhost 窗口
 		// CREATE_NEW_PROCESS_GROUP: 让子进程接收 Ctrl+Break 信号以优雅退出
@@ -207,6 +217,15 @@ func isRunAsAdmin() bool {
 // canRunTun 判断当前进程是否具备开启 TUN 的权限。
 func canRunTun() bool {
 	return isRunAsAdmin()
+}
+
+// coreProcessExecutable 返回运行中核心进程的可执行文件路径。
+func coreProcessExecutable(pid int32) (string, error) {
+	p := findProcessByPid(pid)
+	if p == nil {
+		return "", errors.New("process not found")
+	}
+	return p.Exe()
 }
 
 // tunPermissionGrantSupported 表示是否支持在程序内直接授予权限。

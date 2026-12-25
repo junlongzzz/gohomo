@@ -38,7 +38,10 @@ type TrayMenu struct {
 	}
 
 	RestartCore *systray.MenuItem
-	EditConfig  *systray.MenuItem // 编辑核心配置；订阅启用时先提示再打开
+
+	Config struct {
+		EditConfig *systray.MenuItem // 编辑核心配置；订阅启用时以只读副本查看
+	}
 
 	Dashboard struct {
 		Menu  *systray.MenuItem
@@ -76,14 +79,16 @@ var (
 	trayRefreshCh = make(chan struct{}, 1)
 
 	// trayRuntimeState 记录最近一次写入托盘的动态内容。
-	// Linux 由后台定时刷新，比较后再写可避免每次 tick 都触发 DBus 菜单重建。
+	// 只在内容变化时写菜单，避免每次事件刷新都触发 Linux 下的 DBus 菜单重建。
 	// 读写都在 trayMenuMutex 内。
 	trayRuntimeState struct {
-		initialized  bool
-		coreTitle    string
-		restartTitle string
-		dashVisible  bool
-		localVisible bool
+		initialized     bool
+		coreTitle       string
+		restartTitle    string
+		dashVisible     bool
+		localVisible    bool
+		iconMode        string // 当前托盘图标对应的代理模式
+		iconInitialized bool
 	}
 )
 
@@ -91,6 +96,8 @@ var (
 func initSystray() {
 	// 监听 gohomo.yaml 与 config.override.yaml 的变化，放在此处是避免在初始化核心时就触发配置变化
 	watchConfigFiles()
+	// 监听核心二进制被外部替换（如 mihomo 自更新），及时刷新托盘里的版本号
+	watchCoreBinary()
 	systray.Run(onReady, onExit)
 }
 
@@ -142,18 +149,46 @@ func enableTunMode() {
 	changeAppConfig(WithProxyMode(ProxyModeTun))
 }
 
+// trayIconForProxyMode 返回代理模式对应的托盘图标：
+// 关闭使用原始图标，系统代理使用玫红，TUN 使用琥珀。
+func trayIconForProxyMode(proxyMode string) []byte {
+	switch proxyMode {
+	case ProxyModeSystem:
+		return trayIconSystem
+	case ProxyModeTun:
+		return trayIconTun
+	default:
+		return trayIcon
+	}
+}
+
+// applyTrayIconLocked 按代理模式切换托盘图标；只在模式变化时写入，避免重复触发
+// 托盘刷新（Linux 会向 DBus 发送 NewIcon 信号）。force 用于启动阶段补发一次图标。
+// 调用方必须持有 trayMenuMutex。
+func applyTrayIconLocked(proxyMode string, force bool) {
+	if !force && trayRuntimeState.iconInitialized && trayRuntimeState.iconMode == proxyMode {
+		return
+	}
+	systray.SetIcon(trayIconForProxyMode(proxyMode))
+	trayRuntimeState.iconMode = proxyMode
+	trayRuntimeState.iconInitialized = true
+}
+
 func onReady() {
-	if trayIcon != nil {
-		systray.SetIcon(trayIcon)
-		// Linux 后端在 onReady 与 DBus 属性导出之间并发执行：若 SetIcon 恰好落在
-		// IconPixmap 已构建、props 尚未赋值之间，初始图标会为空且不会补发 NewIcon。
-		// 延迟再设一次，确保桌面环境一定能拿到图标。
-		if !trayClickSupported() {
-			go func() {
-				time.Sleep(time.Second)
-				systray.SetIcon(trayIcon)
-			}()
-		}
+	trayMenuMutex.Lock()
+	applyTrayIconLocked(getAppConfig().ProxyMode, true)
+	trayMenuMutex.Unlock()
+	// Linux 后端在 onReady 与 DBus 属性导出之间并发执行：若 SetIcon 恰好落在
+	// IconPixmap 已构建、props 尚未赋值之间，初始图标会为空且不会补发 NewIcon。
+	// 延迟再设一次，确保桌面环境一定能拿到图标；期间可能已切换代理模式，
+	// 因此按当时的模式重新取图标。
+	if !trayClickSupported() {
+		go func() {
+			time.Sleep(time.Second)
+			trayMenuMutex.Lock()
+			applyTrayIconLocked(getAppConfig().ProxyMode, true)
+			trayMenuMutex.Unlock()
+		}()
 	}
 	sendNotification(I.TranSys("tray.start_message", nil))
 	systray.SetTitle(AppName)
@@ -212,37 +247,10 @@ func onReady() {
 		}()
 	})
 
-	trayMenu.EditConfig = systray.AddMenuItem(I.TranSys("tray.edit_config", nil), "")
-	trayMenu.EditConfig.Click(func() {
-		// 必须异步：本回调由 systray 在 runtime.LockOSThread 的消息泵 goroutine 上
-		// 同步调用，而 currentCoreConfigPath 要取 appConfigMutex —— 该锁在核心重启
-		// 期间被持有时长达秒级。在 UI 线程上等锁会冻住消息泵，托盘与菜单一起卡死
-		go func() {
-			// 订阅启用时该文件由订阅维护，手工修改会在下次更新时被覆盖。
-			// 不置灰（用户仍可能想查看当前内容），改为打开前提示一次
-			if name := activeSubscriptionName(); name != "" {
-				if !messageBoxConfirm(AppName, I.TranSys("msg.subscription.edit_warning", map[string]any{"Name": name})) {
-					return
-				}
-			}
-			_ = shellOpen(currentCoreConfigPath())
-		}()
-	})
+	// 分割线
+	systray.AddSeparator()
 
-	// 与「编辑配置」成对：一个打开核心配置主体，一个打开叠加在上面的覆写文件
-	systray.AddMenuItem(I.TranSys("tray.edit_override", nil), "").Click(func() {
-		// 首次打开时创建一份纯注释模板；写入失败才提示，成功就直接交给系统打开。
-		// 必须异步：与「编辑配置」一样，避免文件系统操作卡住托盘消息泵
-		go func() {
-			if err := ensureCoreOverrideFile(); err != nil {
-				messageBoxAlert(AppName, fmt.Sprint(err))
-				return
-			}
-			_ = shellOpen(coreOverrideFilePath)
-		}()
-	})
-
-	// 订阅子菜单：订阅相关的操作与选择全部收在此处，根菜单不再出现孤立的订阅项。
+	// 订阅子菜单：订阅相关的操作与选择全部收在此处。
 	// 顺序即创建顺序：更新订阅（动作）置顶、不使用订阅、随后是按配置动态伸缩的订阅列表。
 	// 标题在 updateTrayMenu 中补上当前启用的订阅名（与代理模式 / 运行模式一致）
 	trayMenu.Subscription.Menu = systray.AddMenuItem(I.TranSys("tray.subscription.title", nil), "")
@@ -270,6 +278,38 @@ func onReady() {
 		go changeAppConfig(WithEnabledSubscription(""))
 	})
 
+	// 核心配置与配置覆写：直接放一级，紧跟在订阅菜单下面
+	trayMenu.Config.EditConfig = systray.AddMenuItem(I.TranSys("tray.edit_config", nil), "")
+	trayMenu.Config.EditConfig.Click(func() {
+		// 必须异步：本回调由 systray 在 runtime.LockOSThread 的消息泵 goroutine 上
+		// 同步调用，而 currentCoreConfigPath 要取 appConfigMutex —— 该锁在核心重启
+		// 期间被持有时长达秒级。在 UI 线程上等锁会冻住消息泵，托盘与菜单一起卡死
+		go func() {
+			// 订阅启用时该文件由订阅维护，直接修改会在下次更新时被覆盖，
+			// 因此只以只读副本打开供查看；未启用订阅时正常打开真实文件编辑
+			if name := activeSubscriptionName(); name != "" {
+				if err := openCoreConfigReadOnly(); err != nil {
+					messageBoxAlert(AppName, fmt.Sprint(err))
+				}
+				return
+			}
+			_ = shellOpen(currentCoreConfigPath())
+		}()
+	})
+
+	// 与「编辑核心配置」成对：一个打开核心配置主体，一个打开叠加在上面的覆写文件
+	systray.AddMenuItem(I.TranSys("tray.edit_override", nil), "").Click(func() {
+		// 首次打开时创建一份纯注释模板；写入失败才提示，成功就直接交给系统打开。
+		// 必须异步：与「编辑核心配置」一样，避免文件系统操作卡住托盘消息泵
+		go func() {
+			if err := ensureCoreOverrideFile(); err != nil {
+				messageBoxAlert(AppName, fmt.Sprint(err))
+				return
+			}
+			_ = shellOpen(coreOverrideFilePath)
+		}()
+	})
+
 	trayMenu.Dashboard.Menu = systray.AddMenuItem(I.TranSys("tray.core_dashboard.title", nil), "")
 	trayMenu.Dashboard.Local = trayMenu.Dashboard.Menu.AddSubMenuItem(I.TranSys("tray.core_dashboard.options.local_ui", nil), "")
 	trayMenu.Dashboard.Local.Click(func() {
@@ -288,21 +328,22 @@ func onReady() {
 	// 分割线
 	systray.AddSeparator()
 
+	// 程序设置：Gohomo 自身配置，与上方核心配置/控制面板分属两层
 	systray.AddMenuItem(I.TranSys("tray.app_config", nil), "").Click(func() {
 		// 打开配置文件
 		_ = shellOpen(appConfigPath)
 	})
 
-	openMenu := systray.AddMenuItem(I.TranSys("tray.open.title", nil), "")
+	workDirMenu := systray.AddMenuItem(I.TranSys("tray.open.title", nil), "")
 	// 打开本地工作目录
-	openMenu.AddSubMenuItem(I.TranSys("tray.open.options.work_dir", nil), "").Click(func() {
+	workDirMenu.AddSubMenuItem(I.TranSys("tray.open.options.work_dir", nil), "").Click(func() {
 		_ = shellOpen(workDir)
 	})
 
 	// 平台相关的终端入口：Windows 是 PowerShell/cmd，Linux 自动探测终端模拟器
 	for _, terminal := range terminalCommands() {
 		terminal := terminal
-		openMenu.AddSubMenuItem(I.TranSys(terminal.LabelKey, nil), "").Click(func() {
+		workDirMenu.AddSubMenuItem(I.TranSys(terminal.LabelKey, nil), "").Click(func() {
 			// 不阻塞托盘/DBus 回调：终端启动失败时的探测与回退都在后台完成
 			go func() {
 				if err := openTerminalCommand(terminal, workDir); err != nil {
@@ -334,17 +375,25 @@ func onReady() {
 	})
 
 	moreMenu.AddSubMenuItem(I.TranSys("tray.more.options.about", nil), "").Click(func() {
-		about := I.TranSys("msg.info.about", map[string]any{
-			"Name":        AppName,
-			"Description": "Wrapper for Mihomo written in Golang.",
-			"Version":     version,
-			"CoreVersion": getCoreVersion(),
-			"WorkDir":     workDir,
-			"DataDir":     dataDir,
-			"BuildHash":   build,
-			"GoVersion":   runtime.Version(),
-		})
-		go messageBoxAlert(AppName, about)
+		go func() {
+			versionInfo := getCoreVersionInfo()
+			coreVersionText, _ := versionInfo.displayed()
+			if versionInfo.pendingUpdate() {
+				// 运行版本与磁盘文件不一致时把两者都列出来，避免误以为已在跑新版本
+				coreVersionText = fmt.Sprintf("%s → %s", versionInfo.RunningVersion, versionInfo.FileVersion)
+			}
+			about := I.TranSys("msg.info.about", map[string]any{
+				"Name":        AppName,
+				"Description": "Wrapper for Mihomo written in Golang.",
+				"Version":     version,
+				"CoreVersion": coreVersionText,
+				"WorkDir":     workDir,
+				"DataDir":     dataDir,
+				"BuildHash":   build,
+				"GoVersion":   runtime.Version(),
+			})
+			messageBoxAlert(AppName, about)
+		}()
 	})
 
 	// 分割线
@@ -379,15 +428,20 @@ func onReady() {
 }
 
 // refreshTrayRuntime 刷新托盘里随核心状态变化的动态内容：
-// 核心版本、运行状态、外部控制面板菜单的可见性。
+// 核心版本、核心运行状态、外部控制面板菜单的可见性。
 // 取核心版本/运行状态可能阻塞，先在锁外算好，锁内只做菜单写操作。
 func refreshTrayRuntime() {
-	coreTitle := fmt.Sprintf("%s %s", CoreShowName, getCoreVersion())
+	versionInfo := getCoreVersionInfo()
+	coreTitle := versionInfo.title()
+	// 核心运行状态合并到「重启核心」菜单项标题，用「·」与带方括号的配置选择项区分
 	statusText := I.TranSys("tray.core_status.stopped", nil)
-	if isCoreRunning() {
+	if versionInfo.Running {
 		statusText = I.TranSys("tray.core_status.running", nil)
 	}
-	restartTitle := fmt.Sprintf("%s [%s]", I.TranSys("tray.restart_core", nil), statusText)
+	restartTitle := fmt.Sprintf("%s · %s", I.TranSys("tray.restart_core", nil), statusText)
+	if versionInfo.pendingUpdate() {
+		restartTitle = I.TranSys("tray.restart_core_pending", map[string]any{"Title": restartTitle})
+	}
 	dashCfg := getCoreConfig()
 	dashVisible := dashCfg.ApiEnabled
 	localVisible := dashCfg.ApiEnabled && dashCfg.ExternalUiAddr != ""
@@ -454,6 +508,8 @@ func onExit() {
 	// 经 coreMutex 与 restartCore 串行：直接 stopCore 会与在途重启交错，
 	// 把刚被拉起的核心留在后台
 	shutdownCore()
+	// 清理只读预览临时文件；仍被编辑器占用的文件删不掉，留到下次启动清理
+	cleanupPreviewFiles()
 	// 不调用 os.Exit：让 systray.Run 自然返回，main 函数 return 后 defer 才能执行（关日志文件、释放单实例锁）
 }
 
@@ -511,6 +567,9 @@ func updateTrayMenu(appConfig *AppConfig) {
 		trayMenu.ProxyMode.Tun.Check()
 	}
 
+	// 托盘图标随代理模式切换：关闭-原图，系统代理-玫红，TUN-琥珀
+	applyTrayIconLocked(appConfig.ProxyMode, false)
+
 	// 更改托盘运行模式选项
 	trayMenu.RunMode.Rule.Uncheck()
 	trayMenu.RunMode.Global.Uncheck()
@@ -554,6 +613,13 @@ func syncSubscriptionMenu(appConfig *AppConfig) {
 	activeName := ""
 	if active := enabledSubscription(appConfig); active != nil {
 		activeName = active.Name
+	}
+
+	// 订阅启用时 config.yaml 由订阅维护，入口改为只读查看
+	if activeName == "" {
+		trayMenu.Config.EditConfig.SetTitle(I.TranSys("tray.edit_config", nil))
+	} else {
+		trayMenu.Config.EditConfig.SetTitle(I.TranSys("tray.view_config", nil))
 	}
 
 	for _, sub := range appConfig.Subscriptions {
@@ -609,9 +675,13 @@ func syncSubscriptionMenu(appConfig *AppConfig) {
 	}
 	trayMenu.Subscription.Menu.Show()
 
-	// 标题带上当前启用的订阅名，未启用时不加后缀
+	// 标题带上当前启用的订阅名；有订阅但都未启用时显示「未启用」
 	if activeName == "" {
-		trayMenu.Subscription.Menu.SetTitle(I.TranSys("tray.subscription.title", nil))
+		trayMenu.Subscription.Menu.SetTitle(fmt.Sprintf(
+			"%s [%s]",
+			I.TranSys("tray.subscription.title", nil),
+			I.TranSys("tray.subscription.none_active", nil),
+		))
 		// 「更新订阅」此时无事可做，置灰表示暂不可用
 		trayMenu.Subscription.Update.Disable()
 	} else {

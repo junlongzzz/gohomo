@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -10,11 +11,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/spf13/cast"
 	"go.yaml.in/yaml/v3"
 )
@@ -47,15 +50,37 @@ const (
 	coreReadyTimeout = 10 * time.Second
 	// coreReadyPollInterval 端口就绪的轮询间隔
 	coreReadyPollInterval = 100 * time.Millisecond
+	// coreVersionProbeTimeout 执行核心 -v 探测版本的上限
+	coreVersionProbeTimeout = 3 * time.Second
 )
 
-// coreVersionCache 核心版本缓存。
-// 用 mtime+size 双重比对探测核心文件是否被替换；自带 mu 防止并发场景下重复 fork。
+// coreVersionCache 可执行文件版本缓存。
+// 用 path+mtime+size 判断是否需要重新执行 -v；自带 mu 防止并发场景下重复 fork。
 type coreVersionCache struct {
 	mu      sync.Mutex
+	Path    string
 	Version string
+	Valid   bool
 	MTime   time.Time
 	Size    int64
+}
+
+// invalidate 丢弃版本缓存，下次读取时重新探测。
+func (c *coreVersionCache) invalidate() {
+	c.mu.Lock()
+	c.MTime = time.Time{}
+	c.Size = 0
+	c.mu.Unlock()
+}
+
+// coreStartVersionRecord 记录本次核心启动时磁盘文件的版本。
+// 带文件 capability 的核心进程是 non-dumpable，普通用户读不到 /proc/<pid>/exe；
+// 这时用启动时记录的版本兜底（文件未变化时它就是实际运行的版本）。
+type coreStartVersionRecord struct {
+	mu      sync.Mutex
+	PID     int32
+	Version string
+	Valid   bool
 }
 
 var (
@@ -70,8 +95,10 @@ var (
 	coreMutex     sync.Mutex    // 互斥锁，保护核心进程操作 + 配置读取
 	coreLogWriter *SwitchWriter // 日志输出
 
-	coreActivePid atomic.Int32     // 当前活动的核心进程 PID，0 表示未运行
-	coreVersion   coreVersionCache // 核心版本缓存（含自身互斥锁）
+	coreActivePid    atomic.Int32           // 当前活动的核心进程 PID，0 表示未运行
+	coreVersion      coreVersionCache       // 磁盘上核心文件的版本缓存
+	coreRunVersion   coreVersionCache       // 运行中核心进程所用镜像的版本缓存
+	coreStartVersion coreStartVersionRecord // 本次启动时记录的核心文件版本
 
 	proxyEnvVars = []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} // 代理环境变量
 
@@ -237,6 +264,8 @@ func initCore() bool {
 // 刻意不检查管理员权限——那是运行环境的属性，不是配置内容的问题，
 // 由 loadCoreConfig 在真正启动前判断
 func buildCoreConfig(baseConfig map[string]any, tempAppConfig *AppConfig) (map[string]any, *CoreConfig, error) {
+	// CoreOverride 是尚未迁移的旧版内联写法（正常启动时会被迁移到独立文件），
+	// 保留它优先于独立文件的合并顺序以兼容旧配置
 	mergedConfig := deepMerge(baseConfig, tempAppConfig.CoreOverride)
 	// 独立覆写文件 config.override.yaml 后合并：同名键以文件为准。
 	// 两层都支持 ! / + / <> 语义，并按顺序逐层作用
@@ -387,6 +416,11 @@ func startCore() bool {
 	}
 	if isCoreRunning() {
 		log.Println("Core is already running")
+		// 复用已存在的核心（例如上次异常退出留下的进程）时也要建立版本兜底；
+		// 无法读 /proc 的 non-dumpable 核心至少能显示磁盘文件的版本
+		if pid := coreActivePid.Load(); pid > 0 {
+			recordCoreStartVersion(pid)
+		}
 		return true
 	}
 
@@ -403,13 +437,18 @@ func startCore() bool {
 
 	pid := int32(cmd.Process.Pid)
 	coreActivePid.Store(pid)
+	// 记录启动时的文件版本：带文件 capability 的核心是 non-dumpable，
+	// 后续读不到 /proc/<pid>/exe 时用它作为运行版本兜底
+	recordCoreStartVersion(pid)
 	notifyTrayRuntimeChanged()
 
 	// 同时异步等待进程退出，在退出时清空 PID，避免后续操作误用已退出的 PID
 	exited := make(chan error, 1)
 	go func() {
 		err := cmd.Wait()
-		coreActivePid.CompareAndSwap(pid, 0)
+		if coreActivePid.CompareAndSwap(pid, 0) {
+			clearCoreStartVersion()
+		}
 		// 核心自行退出（崩溃/被杀）时立即刷新托盘状态
 		notifyTrayRuntimeChanged()
 		exited <- err
@@ -568,6 +607,7 @@ func stopCore() bool {
 	}
 	if pid == 0 {
 		log.Println("Core is not running")
+		clearCoreStartVersion()
 		return true
 	}
 
@@ -577,6 +617,7 @@ func stopCore() bool {
 		return false
 	}
 	coreActivePid.Store(0)
+	clearCoreStartVersion()
 	notifyTrayRuntimeChanged()
 	log.Println("Core stopped, pid:", pid)
 	return true
@@ -663,38 +704,242 @@ func unsetCoreProxy() bool {
 	return unsetProxy()
 }
 
-// getCoreVersion 返回核心版本号
-// 文件未变直接返回缓存；第一次调用或文件被替换时同步 fork 核心 -v 重新探测（约百毫秒级阻塞）
-func getCoreVersion() string {
-	if corePath == "" {
-		return ""
+// probeCoreVersion 执行可执行文件的 -v 并解析版本号。
+// 只认第一段是 Mihomo 的输出，避免把其他可执行文件的输出误当成核心版本。
+func probeCoreVersion(path string) (string, bool) {
+	// 非核心的可执行文件可能不响应 -v 而长期不退，探测必须有上限，避免卡住托盘刷新
+	ctx, cancel := context.WithTimeout(context.Background(), coreVersionProbeTimeout)
+	defer cancel()
+
+	output, err := execCommandContext(ctx, path, "-v").Output()
+	if err != nil {
+		return "", false
+	}
+	fields := strings.Fields(string(output))
+	if len(fields) >= 3 && strings.EqualFold(fields[0], CoreShowName) {
+		return fields[2], true
+	}
+	return "", false
+}
+
+// getExecutableVersion 返回指定可执行文件的版本；
+// path+mtime+size 未变时直接使用缓存，文件变了才重新 fork -v。
+func getExecutableVersion(cache *coreVersionCache, path string) (string, bool) {
+	if path == "" {
+		return "", false
 	}
 
-	coreVersion.mu.Lock()
-	defer coreVersion.mu.Unlock()
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
 
-	info, err := os.Stat(corePath)
+	info, err := os.Stat(path)
 	if err != nil {
-		// 取不到文件信息就返回上次的缓存
-		return coreVersion.Version
+		return "", false
 	}
 	mtime, size := info.ModTime(), info.Size()
-	if coreVersion.MTime.Equal(mtime) && coreVersion.Size == size {
-		return coreVersion.Version
+	if cache.Path == path && cache.MTime.Equal(mtime) && cache.Size == size {
+		return cache.Version, cache.Valid
 	}
 
-	// 文件变了或没缓存，同步探测
-	var v string
-	if output, err := execCommand(corePath, "-v").Output(); err == nil {
-		fields := strings.Fields(string(output))
-		if len(fields) >= 3 && strings.EqualFold(fields[0], CoreShowName) {
-			v = fields[2]
+	v, ok := probeCoreVersion(path)
+	cache.Path = path
+	cache.Version = v
+	cache.Valid = ok
+	cache.MTime = mtime
+	cache.Size = size
+	return v, ok
+}
+
+// getCoreFileVersion 返回磁盘上核心文件的版本。文件不存在、不可执行或不是
+// Mihomo 核心时返回 false，由调用方显示不可用状态。
+func getCoreFileVersion() (string, bool) {
+	return getExecutableVersion(&coreVersion, corePath)
+}
+
+// getRunningCoreVersion 返回正在运行的核心进程实际使用的版本。
+// 优先读 /proc/<pid>/exe（文件被替换/删除时仍指向进程启动时的 inode）；
+// 带文件 capability 的核心是 non-dumpable，普通用户读不到该路径，
+// 这时退回启动时记录的版本。
+func getRunningCoreVersion() (string, bool) {
+	pid := coreActivePid.Load()
+	if pid <= 0 {
+		return "", false
+	}
+	if exePath, err := coreProcessExecutable(pid); err == nil && exePath != "" {
+		if sameFiles(exePath, corePath) {
+			if v, ok := getCoreFileVersion(); ok {
+				return v, true
+			}
+		} else if v, ok := getExecutableVersion(&coreRunVersion, exePath); ok {
+			return v, true
 		}
 	}
-	coreVersion.Version = v
-	coreVersion.MTime = mtime
-	coreVersion.Size = size
-	return v
+	return getCoreStartVersion(pid)
+}
+
+// recordCoreStartVersion 在核心启动成功后记录磁盘文件的版本，供无法读 /proc 时兜底。
+func recordCoreStartVersion(pid int32) {
+	v, ok := getCoreFileVersion()
+	coreStartVersion.mu.Lock()
+	coreStartVersion.PID = pid
+	coreStartVersion.Version = v
+	coreStartVersion.Valid = ok
+	coreStartVersion.mu.Unlock()
+}
+
+func clearCoreStartVersion() {
+	coreStartVersion.mu.Lock()
+	coreStartVersion.PID = 0
+	coreStartVersion.Version = ""
+	coreStartVersion.Valid = false
+	coreStartVersion.mu.Unlock()
+}
+
+func getCoreStartVersion(pid int32) (string, bool) {
+	coreStartVersion.mu.Lock()
+	defer coreStartVersion.mu.Unlock()
+	if coreStartVersion.PID != pid || !coreStartVersion.Valid {
+		return "", false
+	}
+	return coreStartVersion.Version, true
+}
+
+// sameFiles 判断两个路径是否指向同一个文件（跟随软链，比较设备号+inode）。
+func sameFiles(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ai, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	bi, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(ai, bi)
+}
+
+// coreVersionInfo 汇总托盘需要展示的核心版本信息。
+type coreVersionInfo struct {
+	Running        bool
+	RunningVersion string
+	RunningOK      bool
+	FileVersion    string
+	FileOK         bool
+}
+
+// getCoreVersionInfo 读取运行中进程与磁盘文件的版本。
+func getCoreVersionInfo() coreVersionInfo {
+	info := coreVersionInfo{Running: isCoreRunning()}
+	if info.Running {
+		info.RunningVersion, info.RunningOK = getRunningCoreVersion()
+	}
+	info.FileVersion, info.FileOK = getCoreFileVersion()
+	return info
+}
+
+// displayed 返回要展示的版本文本，以及该文本是否是一个真实版本号。
+// 运行中优先显示实际运行进程的版本；未运行显示磁盘文件版本。
+func (i coreVersionInfo) displayed() (string, bool) {
+	if i.Running {
+		if i.RunningOK && i.RunningVersion != "" {
+			return i.RunningVersion, true
+		}
+		return I.TranSys("tray.core_version.unknown", nil), false
+	}
+	if i.FileOK && i.FileVersion != "" {
+		return i.FileVersion, true
+	}
+	return I.TranSys("tray.core_version.unavailable", nil), false
+}
+
+// title 返回托盘里的核心菜单标题。
+func (i coreVersionInfo) title() string {
+	v, isVersion := i.displayed()
+	if isVersion {
+		return fmt.Sprintf("%s %s", CoreShowName, v)
+	}
+	return fmt.Sprintf("%s (%s)", CoreShowName, v)
+}
+
+// pendingUpdate 表示磁盘上的核心文件与正在运行的进程版本不同，
+// 需要重启核心才能生效。
+func (i coreVersionInfo) pendingUpdate() bool {
+	return i.Running &&
+		i.RunningOK && i.RunningVersion != "" &&
+		i.FileOK && i.FileVersion != "" &&
+		i.RunningVersion != i.FileVersion
+}
+
+// watchCoreBinary 监听核心文件被外部替换（例如 mihomo 通过 API 自更新），
+// 及时刷新托盘里显示的核心版本号。
+// 监听所在目录而不是文件本身：更新器通常是"写临时文件 → rename 覆盖"，
+// 文件 inode 会变化，直接监听文件只能收到一次事件。
+func watchCoreBinary() {
+	if corePath == "" {
+		return
+	}
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		log.Println("Failed to watch core binary:", err)
+		return
+	}
+	if err = watcher.Add(filepath.Dir(corePath)); err != nil {
+		log.Println("Failed to watch core binary:", err)
+		_ = watcher.Close()
+		return
+	}
+
+	go func() {
+		defer watcher.Close()
+
+		var debounceTimer *time.Timer
+		scheduleRefresh := func() {
+			if debounceTimer != nil {
+				debounceTimer.Stop()
+			}
+			// 等更新器写完或改名完成再探测版本，避免对半成品文件执行 -v
+			debounceTimer = time.AfterFunc(time.Second, func() {
+				coreVersion.invalidate()
+				coreRunVersion.invalidate()
+				notifyTrayRuntimeChanged()
+			})
+		}
+
+		coreFilePath := filepath.Clean(corePath)
+		for {
+			select {
+			case event, ok := <-watcher.Events:
+				if !ok {
+					return
+				}
+				if !samePath(event.Name, coreFilePath) {
+					continue
+				}
+				if event.Has(fsnotify.Write) || event.Has(fsnotify.Create) ||
+					event.Has(fsnotify.Rename) || event.Has(fsnotify.Remove) ||
+					event.Has(fsnotify.Chmod) {
+					scheduleRefresh()
+				}
+			case err, ok := <-watcher.Errors:
+				if !ok {
+					return
+				}
+				log.Println("Core binary watcher error:", err)
+			}
+		}
+	}()
+}
+
+// samePath 判断两个路径是否相同。Windows 路径不区分大小写；
+// Linux 必须保持大小写敏感，否则会误匹配同目录下的另一个文件。
+func samePath(a, b string) bool {
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
 
 // 获取core配置信息

@@ -183,7 +183,7 @@ func deepMerge(target map[string]any, other map[string]any) map[string]any {
 			case strings.HasPrefix(key, "+"):
 				k := trimWrap(key[1:])
 				if existing, ok := target[k].([]any); ok {
-					// 新建切片承载结果，避免 append 就地写入 v 的底层数组（v 来自不可变的 CoreOverride 快照）
+					// 新建切片承载结果，避免 append 就地写入 v 的底层数组（v 来自不可变的覆写快照）
 					target[k] = append(append([]any{}, v...), existing...)
 				} else {
 					// 目标无此数组时，前插退化为整体设置，否则覆写内容会被静默丢弃

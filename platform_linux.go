@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	_ "embed"
 	"encoding/binary"
 	"errors"
@@ -26,8 +27,12 @@ const bypassSeparator = ","
 // capNetAdmin 是 Linux capability 编号中的 CAP_NET_ADMIN（创建/配置 TUN、路由表）。
 const capNetAdmin = 12
 
-//go:embed static/icon-tray.png
-var trayIcon []byte // 托盘图标（由 Windows 的 ICO 转换而来，保持两端观感一致）
+//go:embed static/icon-close.png
+var trayIcon []byte // 托盘图标：代理关闭（原始青色，由 Windows 的 ICO 转换而来，保持两端观感一致）
+//go:embed static/icon-system.png
+var trayIconSystem []byte // 托盘图标：系统代理（玫红）
+//go:embed static/icon-tun.png
+var trayIconTun []byte // 托盘图标：TUN 模式（琥珀）
 
 // defaultBypassHosts 是 Linux 下默认的直连地址列表（CIDR 形式）。
 var defaultBypassHosts = []string{
@@ -142,7 +147,12 @@ func messageBox(title, content string, confirm bool) bool {
 
 // execCommand 创建独立会话的控制台子进程，避免终端关闭时收到 SIGHUP。
 func execCommand(name string, arg ...string) *exec.Cmd {
-	cmd := exec.Command(name, arg...)
+	return execCommandContext(context.Background(), name, arg...)
+}
+
+// execCommandContext 与 execCommand 相同，但支持超时/取消。
+func execCommandContext(ctx context.Context, name string, arg ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, arg...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	return cmd
 }
@@ -179,6 +189,16 @@ func isRunAsAdmin() bool {
 // 后者是推荐的免 root 方式，核心由本程序 exec 启动，文件 capability 会在 exec 时生效。
 func canRunTun() bool {
 	return isRunAsAdmin() || coreHasNetAdmin()
+}
+
+// coreProcessExecutable 返回运行中核心进程实际执行的镜像路径。
+// Linux 下 /proc/<pid>/exe 在可执行文件被替换或删除后仍指向进程启动时的 inode，
+// 因此可以用它读取"真正在跑"的版本。
+func coreProcessExecutable(pid int32) (string, error) {
+	if pid <= 0 {
+		return "", errors.New("invalid pid")
+	}
+	return fmt.Sprintf("/proc/%d/exe", pid), nil
 }
 
 // tunPermissionGrantSupported 表示可以在程序内直接给核心授权。

@@ -27,6 +27,7 @@ var (
 	workDir string // 工作目录(程序所在目录)
 	dataDir string // 数据目录(所有用户数据集中于此,便于便携迁移)
 	logDir  string // 日志目录
+	tempDir string // 临时文件目录(data/tmp)
 
 	I *i18n.I18n // i18n
 
@@ -101,6 +102,8 @@ func main() {
 		log.Println(l)
 	}
 
+	// 初始化临时文件目录并清理上次运行遗留的临时文件
+	initTempDir()
 	// 初始化应用配置
 	initAppConfig()
 	// 应用一次性启动参数（Windows 提权重启后切换 TUN）
@@ -133,6 +136,7 @@ func fatal(v ...any) {
 		shutdownCore()
 	}
 	releaseSingleInstanceLock()
+	cleanupPreviewFiles()
 	messageBoxAlert(AppName, fmt.Sprintln(v...))
 	// 错误退出码，方便外部脚本/调度器判断
 	os.Exit(1)

@@ -19,6 +19,7 @@ msg:
         tun_permission_failed: "给核心授予权限失败：{{.Error}}"
         tun_permission_still_missing: "授权命令已执行，但核心仍未获得 CAP_NET_ADMIN。请确认程序目录所在的文件系统支持扩展属性，且没有被 AppArmor/SELinux 拦截。"
         tun_restart_failed: "以管理员身份重新启动失败：{{.Error}}"
+        unavailable: "核心文件不可用，无法重启。请检查 data 目录下的 mihomo 文件是否存在、可执行且完整。"
   # 订阅
   subscription:
     bad_url: "订阅地址无效：{{.Error}}"
@@ -37,7 +38,6 @@ msg:
     write_failed: "写入核心配置失败：{{.Error}}"
     unusable: "订阅内容无法作为核心配置使用，已保留原配置：{{.Error}}"
     updated: "订阅 [{{.Name}}] 已更新"
-    edit_warning: "当前配置由订阅 [{{.Name}}] 自动维护，手工修改会在下次更新订阅时被覆盖。\n\n如需长期保留的个性化调整，请改用 data/config.override.yaml（或 gohomo.yaml 的 core-override）。\n\n仍要打开该文件吗？"
   # 提示消息
   info:
     no_update: "您使用的是最新版本。"
@@ -62,45 +62,53 @@ tray:
   core_status:
     running: "运行中"
     stopped: "已停止"
+  core_version:
+    unknown: "版本未知"
+    unavailable: "核心不可用"
   proxy_mode:
     title: "代理模式"
     options:
       close: "关闭"
-      system: "系统"
-      tun: "TUN"
+      system: "系统代理"
+      tun: "TUN 模式"
   run_mode:
     title: "运行模式"
     options:
-      rule: "规则"
-      global: "全局"
-      direct: "直连"
+      rule: "规则模式"
+      global: "全局模式"
+      direct: "直连模式"
   restart_core: "重启核心"
-  edit_config: "编辑配置"
+  restart_core_pending: "{{.Title}} · 待重启生效"
+  edit_config: "编辑核心配置"
+  view_config: "查看核心配置"
+  edit_override: "编辑配置覆写"
+  config_manage:
+    title: "配置管理"
   subscription:
     title: "订阅"
     none: "不使用订阅"
+    none_active: "未启用"
     update: "更新订阅"
   core_dashboard:
-    title: "核心面板"
+    title: "控制面板"
     options:
-      local_ui: "本地 UI"
-      official_ui: "官方 UI"
-      yacd_ui: "YACD UI"
-      zash_ui: "zashboard UI"
+      local_ui: "本地面板"
+      official_ui: "官方面板"
+      yacd_ui: "YACD"
+      zash_ui: "Zashboard"
   app_config: "程序设置"
-  edit_override: "编辑覆写"
   open:
-    title: "打开"
+    title: "工作目录"
     options:
-      work_dir: "工作目录"
-      powershell: "PowerShell"
-      cmd: "命令提示符"
-      terminal: "终端"
+      work_dir: "打开工作目录"
+      powershell: "在 PowerShell 中打开"
+      cmd: "在命令提示符中打开"
+      terminal: "在终端中打开"
   more:
     title: "更多"
     options:
       auto_start: "开机自启"
       core_log: "记录核心日志"
-      check_update: "检测更新"
+      check_update: "检查更新"
       about: "关于"
   exit: "退出"

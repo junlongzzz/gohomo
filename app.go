@@ -33,7 +33,10 @@ type AppConfig struct {
 	ProxyMode      string               `yaml:"proxy-mode" mapstructure:"proxy-mode"`             // 代理模式 close-关闭 system-系统 tun-tun(需要管理员权限运行)
 	CoreLogEnabled bool                 `yaml:"core-log-enabled" mapstructure:"core-log-enabled"` // 是否启用记录核心日志
 	CoreRunMode    string               `yaml:"core-run-mode" mapstructure:"core-run-mode"`       // 运行模式 rule-规则 global-全局 direct-直连
-	CoreOverride   map[string]any       `yaml:"core-override" mapstructure:"core-override"`       // 核心覆盖配置
+	// CoreOverride 是旧版内联在 gohomo.yaml 里的核心覆写，已废弃。
+	// 新配置统一使用独立的 config.override.yaml（CoreOverrideFile）；
+	// 该字段只用于尚未迁移的旧配置，写入时为空则省略
+	CoreOverride map[string]any `yaml:"core-override,omitempty" mapstructure:"core-override"`
 	// CoreOverrideFile 独立覆写文件 config.override.yaml 的内容。
 	// yaml:"-" 保证它永远不会被写回 gohomo.yaml；但它是配置快照的一部分，
 	// 参与 reloadFromDisk / diffApply 的 DeepEqual 比较，因此文件变化能被自动感知
@@ -171,6 +174,14 @@ func initAppConfig() {
 		}
 	}
 
+	// 旧版内联 core-override 迁移到独立覆写文件。
+	// 独立文件已有内容时不自动合并，保留兼容读取并记录日志
+	if migrated, err := migrateInlineCoreOverride(appConfigPath, coreOverrideFilePath); err != nil {
+		log.Println("Failed to migrate inline core-override:", err)
+	} else if migrated {
+		log.Println("Migrated inline core-override to", coreOverrideFilePath)
+	}
+
 	appConfigViper = viper.NewWithOptions(viper.KeyDelimiter("::"))
 	appConfigViper.SetConfigFile(appConfigPath)
 
@@ -205,7 +216,6 @@ func defaultAppConfig() *AppConfig {
 		ProxyMode:      ProxyModeSystem,
 		CoreLogEnabled: false,
 		CoreRunMode:    CoreRunModeRule,
-		CoreOverride:   make(map[string]any),
 		Subscriptions:  []SubscriptionConfig{},
 	}
 }
@@ -495,8 +505,7 @@ func mergeYAMLNode(node, want *yaml.Node, path []string) bool {
 			if idx < 0 {
 				continue // 磁盘上没有的字段，稍后由重排补进来
 			}
-			// 空映射/空序列表示"程序对该字段没有意见"，保留磁盘原样：
-			// core-override 在内存里常常是 {}，但磁盘上可能有用户写的整段 provider 配置
+			// 空映射/空序列表示"程序对该字段没有意见"，保留磁盘原样
 			if isEmptyYAMLNode(wv) {
 				continue
 			}
@@ -560,7 +569,7 @@ var yamlSequenceIdentities = map[string]string{
 }
 
 // pruneUnknownTopLevelKeys 删掉磁盘上存在、但程序不认识的顶层 key（拼写错误、废弃字段）。
-// 只处理顶层：嵌套内容属于用户的自由发挥（core-override 整段都是），不能替用户裁剪
+// 只处理顶层：嵌套内容属于用户的自由发挥，不能替用户裁剪
 func pruneUnknownTopLevelKeys(disk, want *yaml.Node) {
 	if disk.Kind != yaml.MappingNode || want.Kind != yaml.MappingNode {
 		return
@@ -777,7 +786,7 @@ func applyAppConfig(newCfg *AppConfig, reportErrors bool) {
 
 // diffApply 按字段差异应用生效
 // 关键优化：close↔system 切换不重启核心，只调系统代理；
-// 仅在 CoreRunMode / CoreOverride（含独立覆写文件）、或切换 TUN 模式时才必须重启核心
+// 仅在 CoreRunMode / 覆写（独立覆写文件，或尚未迁移的旧版内联覆写）、或切换 TUN 模式时才必须重启核心
 func diffApply(old, new *AppConfig, notify bool) {
 	if old.AutoStart != new.AutoStart {
 		if err := setAutoStart(new.AutoStart); err != nil {
@@ -804,9 +813,10 @@ func diffApply(old, new *AppConfig, notify bool) {
 	reportErrors := subscriptionEnabledChanged
 	subscriptionEnabledChanged = false
 
-	// CoreRunMode/CoreOverride 改了 → 必须重启核心；TUN 是核心的 feature，所以切换 TUN 也要重启。
-	// CoreOverrideFile 来自 config.override.yaml，同样参与比较：用户保存文件后 reloadFromDisk
-	// 会把它读进新快照，这里据此重启核心，不需要单独的 reload 路径
+	// CoreRunMode / 覆写改了 → 必须重启核心；TUN 是核心的 feature，所以切换 TUN 也要重启。
+	// CoreOverrideFile 来自 config.override.yaml，用户保存文件后 reloadFromDisk 会把它
+	// 读进新快照，这里据此重启核心，不需要单独的 reload 路径。
+	// CoreOverride 是尚未迁移的旧版内联写法，保留比较以兼容旧配置
 	coreRestart := old.CoreRunMode != new.CoreRunMode ||
 		!reflect.DeepEqual(old.CoreOverride, new.CoreOverride) ||
 		!reflect.DeepEqual(old.CoreOverrideFile, new.CoreOverrideFile) ||
@@ -841,6 +851,15 @@ func diffApply(old, new *AppConfig, notify bool) {
 // reportErrors 语义与 diffApply 一致：后台订阅刷新传 false，失败只记日志；
 // 否则自动刷新拿到一份语义不可用的配置时，每次启动都会弹一个用户没触发过的框
 func applyCoreConfigChange(cfg *AppConfig, reportErrors bool) {
+	// 核心文件被删除/替换成不可用文件时，不要先停掉仍在运行的旧核心；
+	// 保留旧核心比"停掉后起不来"更安全，用户修好文件后可以再重启
+	if _, ok := getCoreFileVersion(); !ok {
+		log.Println("Core file unavailable, skip restarting core")
+		if reportErrors {
+			go messageBoxAlert(AppName, I.TranSys("msg.error.core.config.unavailable", nil))
+		}
+		return
+	}
 	if err := loadCoreConfig(); err != nil {
 		// 加载失败：旧核心仍在跑旧配置，代理保持原状不动
 		log.Println("Failed to load core config:", err)
@@ -1086,6 +1105,10 @@ func needsConfigRewrite() bool {
 
 	// 检查结构体字段是否全部存在于文件中
 	for k := range structFields {
+		if k == "core-override" {
+			// 已废弃：新配置不再写入，只有尚未迁移的旧配置才可能包含它
+			continue
+		}
 		if _, ok := fileKeys[k]; !ok {
 			return true
 		}
