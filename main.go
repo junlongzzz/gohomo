@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -12,7 +11,13 @@ import (
 	"time"
 
 	"github.com/junlongzzz/gohomo/i18n"
-	"golang.org/x/sys/windows"
+)
+
+// 启动参数。Windows 从托盘切换 TUN 需要整个进程提权时，会以管理员身份
+// 重新启动自己并传入这两个参数。
+const (
+	argEnableTun    = "--enable-tun"    // 新实例启动后把代理模式切到 TUN
+	argWaitInstance = "--wait-instance" // 等待旧实例退出并释放单实例锁
 )
 
 var (
@@ -22,12 +27,12 @@ var (
 	workDir string // 工作目录(程序所在目录)
 	dataDir string // 数据目录(所有用户数据集中于此,便于便携迁移)
 	logDir  string // 日志目录
+	tempDir string // 临时文件目录(data/tmp)
 
 	I *i18n.I18n // i18n
 
-	logFilePath    string         // 当前正在写入的日志文件路径，防止被清理
-	lockFilePath   string         // 单实例锁文件路径
-	lockFileHandle windows.Handle // 锁文件句柄
+	logFilePath    string // 当前正在写入的日志文件路径，防止被清理
+	instanceLocked bool   // 是否已持有单实例锁
 
 	// appExiting 标记程序正在退出。退出时的清理（fatal/onExit）不持锁，
 	// 后台的订阅刷新据此提前放弃，避免与清理路径交错操作同一个核心进程
@@ -97,14 +102,20 @@ func main() {
 		log.Println(l)
 	}
 
+	// 初始化临时文件目录并清理上次运行遗留的临时文件
+	initTempDir()
 	// 初始化应用配置
 	initAppConfig()
+	// 应用一次性启动参数（Windows 提权重启后切换 TUN）
+	applyStartupOptions()
 	// 确定核心程序与配置文件路径（订阅需要在此之前决定配置来源）
 	initCorePaths()
 	// 决定核心配置来源；返回值表示核心就绪后是否还需刷新一次订阅
 	refreshAfterCoreStart := initSubscription()
-	// 初始化核心
-	initCore()
+	// 初始化核心；返回 false 表示当前进程即将退出，由提权重启的新实例接管
+	if !initCore() {
+		return
+	}
 	// 核心已就绪（含端口），此时发起订阅刷新才不会再撞上"代理指向未监听的端口"。
 	// 自动刷新不弹错误框：订阅源不可用不该每次启动都打扰用户，失败仅记日志
 	if refreshAfterCoreStart {
@@ -119,60 +130,62 @@ func fatal(v ...any) {
 	log.Println(v...)
 	// 置位后等待在途的订阅刷新让路，再开始清理，避免两条路径交错操作同一个核心进程
 	appExiting.Store(true)
-	if lockFileHandle != 0 {
-		// 文件锁已经初始化表示程序已正常运行，退出需要清理。
+	if instanceLocked {
+		// 单实例锁已获取表示程序已正常运行，退出需要清理。
 		// 经 coreMutex 与在途的 restartCore 串行，避免刚停掉的核心又被拉起
 		shutdownCore()
 	}
 	releaseSingleInstanceLock()
+	cleanupPreviewFiles()
 	messageBoxAlert(AppName, fmt.Sprintln(v...))
 	// 错误退出码，方便外部脚本/调度器判断
 	os.Exit(1)
 }
 
-// 检查是否为单实例
-func checkSingleInstance() {
-	lockFilePath = filepath.Join(os.TempDir(), "gohomo.pid")
-	// 将路径转换为 UTF16
-	pathPtr, _ := windows.UTF16PtrFromString(lockFilePath)
-
-	// 尝试创建/打开文件
-	// FILE_SHARE_READ: 允许别人读
-	// 但不给 FILE_SHARE_WRITE 或 FILE_SHARE_DELETE，这样第二个进程尝试打开时就会失败
-	handle, err := windows.CreateFile(
-		pathPtr,
-		windows.GENERIC_READ|windows.GENERIC_WRITE,
-		0, // 0 表示不共享：第二个进程尝试打开会报 "Access is denied"
-		nil,
-		windows.OPEN_ALWAYS,
-		windows.FILE_ATTRIBUTE_NORMAL,
-		0,
-	)
-
-	if err != nil {
-		// 如果报错是“拒绝访问”或“文件被占用”，说明已有实例
-		if errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-			fatal(I.TranSys("msg.error.already_running", nil))
+// hasCommandLineFlag 判断启动参数中是否包含指定开关。
+func hasCommandLineFlag(flag string) bool {
+	for _, arg := range os.Args[1:] {
+		if arg == flag {
+			return true
 		}
-		return
 	}
-
-	// 成功获取句柄，将其存入全局变量防止被 GC 回收
-	lockFileHandle = handle
+	return false
 }
 
-// releaseSingleInstanceLock 释放单实例锁句柄并清理 pid 文件，可重复调用
-func releaseSingleInstanceLock() {
-	if lockFileHandle == 0 {
-		// 未持有锁（例如第二个实例启动失败走 fatal 路径），不能去动属于其他实例的 pid 文件
+// 检查是否为单实例
+func checkSingleInstance() {
+	acquired, err := acquireInstanceLock()
+	if err != nil {
+		// 无法创建/锁定文件时不阻止启动，只记录日志
+		log.Println("Failed to acquire single instance lock:", err)
 		return
 	}
-	_ = windows.CloseHandle(lockFileHandle)
-	lockFileHandle = 0
-	if lockFilePath != "" {
-		// 句柄已关闭（独占打开时无法删除），此时才能安全清理 pid 文件
-		_ = os.Remove(lockFilePath)
+	// 提权重启时旧实例还在做退出清理，新实例需要等它释放锁再接管
+	if !acquired && hasCommandLineFlag(argWaitInstance) {
+		deadline := time.Now().Add(30 * time.Second)
+		for !acquired && time.Now().Before(deadline) {
+			time.Sleep(200 * time.Millisecond)
+			acquired, err = acquireInstanceLock()
+			if err != nil {
+				log.Println("Failed to acquire single instance lock:", err)
+				return
+			}
+		}
 	}
+	if !acquired {
+		fatal(I.TranSys("msg.error.already_running", nil))
+	}
+	instanceLocked = true
+}
+
+// releaseSingleInstanceLock 释放单实例锁，可重复调用
+func releaseSingleInstanceLock() {
+	if !instanceLocked {
+		// 未持有锁（例如第二个实例启动失败走 fatal 路径），不能去动属于其他实例的锁文件
+		return
+	}
+	instanceLocked = false
+	releaseInstanceLock()
 }
 
 // 删除清理指定过期时长的日志文件

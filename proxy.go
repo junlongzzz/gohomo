@@ -6,29 +6,10 @@ import (
 	"github.com/UruhaLushia/sysproxy-go/sysproxy"
 )
 
-// 默认代理白名单
-var defaultBypassHosts = []string{
-	"localhost",
-	"127.*",
-	"192.168.*",
-	"10.*",
-	"172.16.*",
-	"172.17.*",
-	"172.18.*",
-	"172.19.*",
-	"172.20.*",
-	"172.21.*",
-	"172.22.*",
-	"172.23.*",
-	"172.24.*",
-	"172.25.*",
-	"172.26.*",
-	"172.27.*",
-	"172.28.*",
-	"172.29.*",
-	"172.30.*",
-	"172.31.*",
-	"<local>",
+// formatProxyBypass 将白名单列表转换为当前平台系统代理需要的分隔格式。
+// Windows 使用 ";"，GNOME/KDE 使用 ","。
+func formatProxyBypass(hosts []string) string {
+	return strings.Join(hosts, bypassSeparator)
 }
 
 // 获取代理开启状态
@@ -64,7 +45,7 @@ func setProxy(enable bool, host, port, bypass string) bool {
 	if enable {
 		if bypass == "" {
 			// 使用默认白名单
-			bypass = strings.Join(defaultBypassHosts, ";")
+			bypass = formatProxyBypass(defaultBypassHosts)
 		}
 		err = sysproxy.SetProxy(&sysproxy.Options{
 			Proxy:  sysproxy.FormatServer(host, port),

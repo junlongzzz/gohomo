@@ -1,6 +1,19 @@
 ## 🛠️ 覆写规则
 
-`core-override` 的覆写采用**深度合并**策略。这意味着，你的自定义配置会与核心原有配置智能融合，而非粗暴替换。你可以通过特殊后缀来控制合并的具体行为。
+核心配置覆写写在独立的 `data/config.override.yaml` 中。直接把 Mihomo 配置原文粘贴进去，**无需缩进**；文件不存在时不生效。程序只读不写（仅首次从托盘打开时会创建一份纯注释模板），注释和顺序会原样保留，保存后自动重启核心。可用托盘的 **编辑配置覆写** 打开。
+
+合并优先级从低到高：
+
+```
+data/config.yaml（订阅产物或手工配置）
+  → data/config.override.yaml
+  → 程序接管的 mode / tun.enable
+```
+
+> 旧版本写在 `data/gohomo.yaml` 里的 `core-override` 会在启动时自动迁移到 `data/config.override.yaml`。
+> 如果独立文件已有内容，程序不会自动合并（覆写操作符无法安全合并），会保留内联兼容读取并在日志中提示，请手动合并后删除 `gohomo.yaml` 中的 `core-override`。
+
+覆写采用**深度合并**策略。这意味着，你的自定义配置会与核心原有配置智能融合，而非粗暴替换。你可以通过特殊后缀来控制合并的具体行为。
 
 **1. 普通值：直接覆盖**
 
@@ -11,9 +24,8 @@
 # mixed-port: 7890
 
 # 覆写配置
-core-override:
-  mixed-port: 7895
-  log-level: info     # 原配置不存在时新增字段
+mixed-port: 7895
+log-level: info     # 原配置不存在时新增字段
 
 # 最终效果
 # mixed-port: 7895
@@ -32,10 +44,9 @@ core-override:
 #   ipv6: true
 
 # 覆写配置：默认合并
-core-override:
-  dns:
-    ipv6: false       # 仅将 ipv6 改为 false，enable 依然为 true
-    listen: :1053     # 新增一个 listen 字段
+dns:
+  ipv6: false       # 仅将 ipv6 改为 false，enable 依然为 true
+  listen: :1053     # 新增一个 listen 字段
 
 # 最终效果
 # dns:
@@ -46,9 +57,8 @@ core-override:
 
 ```yaml
 # 覆写配置：强制覆盖
-core-override:
-  dns!:
-    enable: false     # 整个原 dns 对象被丢弃，完全由这个新对象替代
+dns!:
+  enable: false     # 整个原 dns 对象被丢弃，完全由这个新对象替代
 
 # 最终效果
 # dns:
@@ -71,17 +81,15 @@ core-override:
 
 # -------------------------------
 # 示例 1: 整体覆盖
-# core-override:
-#   rules:
-#     - DOMAIN,baidu.com,DIRECT
+# rules:
+#   - DOMAIN,baidu.com,DIRECT
 # 最终效果：rules 只剩这一条
 #   - DOMAIN,baidu.com,DIRECT
 
 # -------------------------------
 # 示例 2: 前插
-# core-override:
-#   +rules:
-#     - DOMAIN,baidu.com,DIRECT
+# +rules:
+#   - DOMAIN,baidu.com,DIRECT
 # 最终效果：新规则被放在了最前面
 #   - DOMAIN,baidu.com,DIRECT
 #   - GEOIP,CN,DIRECT
@@ -89,9 +97,8 @@ core-override:
 
 # -------------------------------
 # 示例 3: 后插
-# core-override:
-#   rules+:
-#     - DOMAIN-SUFFIX,google.com,Proxy
+# rules+:
+#   - DOMAIN-SUFFIX,google.com,Proxy
 # 最终效果：新规则被追加到了最后
 #   - GEOIP,CN,DIRECT
 #   - MATCH,Proxy
@@ -110,36 +117,36 @@ dns:
       - 8.8.8.8
 
 # 覆写配置示例
-core-override:
-  dns:
-    nameserver-policy:
-      # 1. 直接覆盖原来的 "+.google.cn" 项
-      <+.google.cn>:
-        - 114.114.114.114
-      # 最终效果
-      # +.google.cn:
-      #   - 114.114.114.114
+dns:
+  nameserver-policy:
+    # 1. 直接覆盖原来的 "+.google.cn" 项
+    <+.google.cn>:
+      - 114.114.114.114
+    # 最终效果
+    # +.google.cn:
+    #   - 114.114.114.114
 
-      # 2. 在原有 "+.google.cn" 项前插入新内容
-      +<+.google.cn>:
-        - 223.5.5.5
-      # 最终效果
-      # +.google.cn:
-      #   - 223.5.5.5
-      #   - 8.8.8.8
+    # 2. 在原有 "+.google.cn" 项前插入新内容
+    +<+.google.cn>:
+      - 223.5.5.5
+    # 最终效果
+    # +.google.cn:
+    #   - 223.5.5.5
+    #   - 8.8.8.8
 
-      # 3. 在原有 "+.google.cn" 项后追加新内容
-      <+.google.cn>+:
-        - 119.29.29.29
-      # 最终效果
-      # +.google.cn:
-      #   - 8.8.8.8
-      #   - 119.29.29.29
+    # 3. 在原有 "+.google.cn" 项后追加新内容
+    <+.google.cn>+:
+      - 119.29.29.29
+    # 最终效果
+    # +.google.cn:
+    #   - 8.8.8.8
+    #   - 119.29.29.29
 ```
 
 ---
 
 ## ⚠️ 注意事项
 
-- **覆写优先级**：`core-override` 的优先级低于程序直接接管的配置项（比如 TUN 的是否启用 `enable` 配置覆写无效，但 TUN
-  的其余配置是完全支持的）
+- **覆写优先级**：`data/config.override.yaml` 的优先级低于程序直接接管的配置项（比如 TUN 的是否启用 `enable`
+  配置覆写无效，但 TUN 的其余配置是完全支持的）
+- **独立文件写坏时**：程序会保留上一份生效的覆写并记录日志，不会因为编辑过程中的半成品把覆盖清空；保存为合法 YAML 后自动恢复

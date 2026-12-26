@@ -1,0 +1,366 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	_ "embed"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"unsafe"
+
+	"github.com/shirou/gopsutil/v4/process"
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
+)
+
+const regKeyAutoStart = `SOFTWARE\Microsoft\Windows\CurrentVersion\Run`
+
+// bypassSeparator 是 WinINET 代理例外列表使用的分隔符。
+const bypassSeparator = ";"
+
+//go:embed static/icon-close.ico
+var trayIcon []byte // 托盘图标：代理关闭（原始青色，Windows 使用 ICO）
+//go:embed static/icon-system.ico
+var trayIconSystem []byte // 托盘图标：系统代理（玫红）
+//go:embed static/icon-tun.ico
+var trayIconTun []byte // 托盘图标：TUN 模式（琥珀）
+
+// defaultBypassHosts 是 Windows 下默认的直连地址列表。
+var defaultBypassHosts = []string{
+	"localhost",
+	"127.*",
+	"192.168.*",
+	"10.*",
+	"172.16.*",
+	"172.17.*",
+	"172.18.*",
+	"172.19.*",
+	"172.20.*",
+	"172.21.*",
+	"172.22.*",
+	"172.23.*",
+	"172.24.*",
+	"172.25.*",
+	"172.26.*",
+	"172.27.*",
+	"172.28.*",
+	"172.29.*",
+	"172.30.*",
+	"172.31.*",
+	"<local>",
+}
+
+var (
+	lockFilePath   string
+	lockFileHandle windows.Handle
+
+	modKernel32 = windows.NewLazySystemDLL("kernel32.dll")
+
+	procFreeConsole              = modKernel32.NewProc("FreeConsole")
+	procAttachConsole            = modKernel32.NewProc("AttachConsole")
+	procSetConsoleCtrlHandler    = modKernel32.NewProc("SetConsoleCtrlHandler")
+	procGenerateConsoleCtrlEvent = modKernel32.NewProc("GenerateConsoleCtrlEvent")
+)
+
+// acquireInstanceLock 通过独占打开 pid 文件实现单实例。
+// acquired=false 且 err=nil 表示已有实例在运行；其他错误由调用方决定是否继续。
+func acquireInstanceLock() (acquired bool, err error) {
+	lockFilePath = filepath.Join(os.TempDir(), "gohomo.pid")
+	pathPtr, _ := windows.UTF16PtrFromString(lockFilePath)
+
+	// 不共享读写：第二个进程打开时会得到共享冲突/拒绝访问
+	handle, err := windows.CreateFile(
+		pathPtr,
+		windows.GENERIC_READ|windows.GENERIC_WRITE,
+		0,
+		nil,
+		windows.OPEN_ALWAYS,
+		windows.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	lockFileHandle = handle
+	return true, nil
+}
+
+func releaseInstanceLock() {
+	if lockFileHandle == 0 {
+		return
+	}
+	_ = windows.CloseHandle(lockFileHandle)
+	lockFileHandle = 0
+	if lockFilePath != "" {
+		// 句柄已关闭（独占打开时无法删除），此时才能安全清理 pid 文件
+		_ = os.Remove(lockFilePath)
+	}
+}
+
+// sendShutdownSignal 向核心发送优雅退出信号。
+// Windows 没有 SIGTERM，用控制台 CTRL_BREAK 让 mihomo 走正常退出流程。
+func sendShutdownSignal(pid int32) error {
+	if pid <= 0 {
+		return errors.New("pid can not be zero")
+	}
+	// 先脱离当前 console；GUI 进程本身没有 console，ERROR_INVALID_HANDLE 是正常的
+	ret, _, err := procFreeConsole.Call()
+	if ret == 0 && !errors.Is(err, windows.ERROR_INVALID_HANDLE) {
+		return err
+	}
+
+	// 恢复父控制台
+	defer procAttachConsole.Call(uintptr(^uint32(0)))
+
+	// 尝试附加到目标进程的控制台
+	ret, _, err = procAttachConsole.Call(uintptr(pid))
+	if ret == 0 {
+		// ERROR_INVALID_HANDLE：目标进程没有控制台，无法发送 Ctrl 事件，需要走 force kill
+		// ERROR_ACCESS_DENIED：已有控制台，可能是权限问题，仍然尝试发送
+		if errors.Is(err, windows.ERROR_INVALID_HANDLE) {
+			return fmt.Errorf("target process %d has no console: %w", pid, windows.ERROR_INVALID_HANDLE)
+		}
+		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return err
+		}
+	}
+
+	// 尝试设置控制台处理程序，让当前进程忽略 Ctrl 事件（防止误伤自己）
+	ret, _, err = procSetConsoleCtrlHandler.Call(0, 1)
+	if ret == 0 {
+		return err
+	}
+	// 恢复当前进程对 Ctrl 事件的响应
+	defer procSetConsoleCtrlHandler.Call(0, 0)
+
+	// 发送 CTRL_BREAK_EVENT 事件，因为 windows 不支持信号
+	ret, _, err = procGenerateConsoleCtrlEvent.Call(windows.CTRL_BREAK_EVENT, uintptr(pid))
+	if ret == 0 {
+		return err
+	}
+
+	return nil
+}
+
+// shellOpen 用系统默认关联程序打开 URL / 文件 / 目录
+func shellOpen(target string) error {
+	verb, _ := windows.UTF16PtrFromString("open")
+	file, _ := windows.UTF16PtrFromString(target)
+	return windows.ShellExecute(0, verb, file, nil, nil, windows.SW_SHOWNORMAL)
+}
+
+// messageBox 显示消息框；confirm 为 true 时带确认/取消按钮。
+// 返回值：alert 恒为 true；confirm 为用户是否点击确认。
+func messageBox(title, content string, confirm bool) bool {
+	captionPtr, _ := windows.UTF16PtrFromString(title)
+	textPtr, _ := windows.UTF16PtrFromString(content)
+	flags := uint32(windows.MB_OK | windows.MB_ICONINFORMATION)
+	if confirm {
+		flags = windows.MB_OKCANCEL | windows.MB_ICONQUESTION
+	}
+	ret, _ := windows.MessageBox(0, textPtr, captionPtr, flags)
+	return ret == 1
+}
+
+// execCommand 创建不显示控制台窗口的控制台子进程。
+func execCommand(name string, arg ...string) *exec.Cmd {
+	return execCommandContext(context.Background(), name, arg...)
+}
+
+// execCommandContext 与 execCommand 相同，但支持超时/取消。
+func execCommandContext(ctx context.Context, name string, arg ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, arg...)
+	cmd.SysProcAttr = &windows.SysProcAttr{
+		// CREATE_NO_WINDOW: 控制台子进程不分配可见的 conhost 窗口
+		// CREATE_NEW_PROCESS_GROUP: 让子进程接收 Ctrl+Break 信号以优雅退出
+		CreationFlags: windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_NO_WINDOW,
+		HideWindow:    true,
+	}
+	return cmd
+}
+
+// isRunAsAdmin 判断当前进程是否以管理员权限运行。
+func isRunAsAdmin() bool {
+	var token windows.Token
+	err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &token)
+	if err != nil {
+		return false
+	}
+	defer token.Close()
+
+	var elevated uint32
+	var outLen uint32
+
+	err = windows.GetTokenInformation(
+		token,
+		windows.TokenElevation,
+		(*byte)(unsafe.Pointer(&elevated)),
+		uint32(unsafe.Sizeof(elevated)),
+		&outLen,
+	)
+	if err != nil {
+		return false
+	}
+
+	return elevated != 0
+}
+
+// canRunTun 判断当前进程是否具备开启 TUN 的权限。
+func canRunTun() bool {
+	return isRunAsAdmin()
+}
+
+// coreProcessExecutable 返回运行中核心进程的可执行文件路径。
+func coreProcessExecutable(pid int32) (string, error) {
+	p := findProcessByPid(pid)
+	if p == nil {
+		return "", errors.New("process not found")
+	}
+	return p.Exe()
+}
+
+// tunPermissionGrantSupported 表示是否支持在程序内直接授予权限。
+// Windows 需要通过 UAC 以管理员身份重新启动程序，不走此流程。
+func tunPermissionGrantSupported() bool {
+	return false
+}
+
+// grantCoreTunPermission 在 Windows 下不支持：没有文件 capability，
+// TUN 必须让整个进程以管理员身份运行。
+func grantCoreTunPermission() error {
+	return errors.New("granting TUN permission from the app is not supported on Windows")
+}
+
+// tunElevationRestartSupported 表示需要以管理员身份重新启动整个程序来开启 TUN。
+func tunElevationRestartSupported() bool {
+	return true
+}
+
+// restartElevatedForTun 通过 UAC 以管理员身份重新启动自己，新实例会等待
+// 当前进程释放单实例锁后接管，并应用 --enable-tun。
+// launched=false 表示用户在 UAC 中取消，不是错误。
+func restartElevatedForTun() (launched bool, err error) {
+	exePath, err := os.Executable()
+	if err != nil {
+		return false, err
+	}
+	verb, _ := windows.UTF16PtrFromString("runas")
+	file, _ := windows.UTF16PtrFromString(exePath)
+	args, _ := windows.UTF16PtrFromString(argEnableTun + " " + argWaitInstance)
+	cwd, _ := windows.UTF16PtrFromString(filepath.Dir(exePath))
+	err = windows.ShellExecute(0, verb, file, args, cwd, windows.SW_SHOWNORMAL)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_CANCELLED) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func setAutoStart(enable bool) error {
+	exePath, err := os.Executable()
+	if err != nil {
+		return err
+	}
+
+	key, err := registry.OpenKey(registry.CURRENT_USER, regKeyAutoStart, registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer key.Close()
+
+	if enable {
+		if err = key.SetStringValue(AppName, fmt.Sprintf(`"%s"`, exePath)); err != nil {
+			return err
+		}
+	} else {
+		if err = key.DeleteValue(AppName); err != nil && !errors.Is(err, registry.ErrNotExist) {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func isAutoStartEnabled() bool {
+	exePath, err := os.Executable()
+	if err != nil {
+		return false
+	}
+
+	key, err := registry.OpenKey(registry.CURRENT_USER, regKeyAutoStart, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer key.Close()
+
+	val, _, err := key.GetStringValue(AppName)
+	if err != nil {
+		return false
+	}
+
+	expected := fmt.Sprintf(`"%s"`, exePath)
+
+	return strings.EqualFold(val, expected)
+}
+
+// processNameMatches 判断进程是否就是核心进程。
+func processNameMatches(p *process.Process, name string) bool {
+	if p == nil || name == "" {
+		return false
+	}
+	n, err := p.Name()
+	return err == nil && strings.EqualFold(n, name)
+}
+
+// coreBinaryMatches 判断文件名是否是可用的核心程序。
+func coreBinaryMatches(name string, _ os.FileInfo) bool {
+	lower := strings.ToLower(name)
+	return strings.HasPrefix(lower, strings.ToLower(CoreShowName)) && strings.HasSuffix(lower, ".exe")
+}
+
+// trayClickSupported 表示托盘库是否支持通过点击回调主动弹出菜单。
+// Windows 支持 SetOnClick/SetOnRClick + ShowMenu。
+func trayClickSupported() bool {
+	return true
+}
+
+// terminalCommands 返回 Windows 下可用的终端启动项。
+func terminalCommands() []terminalCommand {
+	ps := "pwsh.exe"
+	// 先判断 pwsh.exe 是否在环境变量内存在
+	if _, err := exec.LookPath(ps); err != nil {
+		ps = "powershell.exe"
+	}
+	return []terminalCommand{
+		{LabelKey: "tray.open.options.powershell", Name: ps},
+		{LabelKey: "tray.open.options.cmd", Name: "cmd.exe"},
+	}
+}
+
+// openTerminalCommand 在指定目录打开终端窗口。
+// 注意：不能删掉 Stdin/Stdout/Stderr = os.Std*。GUI 进程没有控制台，
+// 但赋值后 Go 不会为子进程打开 NUL 设备；配合 CREATE_NEW_CONSOLE，
+// 子进程才能正确附着到新控制台。
+func openTerminalCommand(tc terminalCommand, dir string) error {
+	cmd := exec.Command(tc.Name)
+	cmd.Dir = dir
+	cmd.Env = os.Environ()
+	cmd.SysProcAttr = &windows.SysProcAttr{
+		CreationFlags: windows.CREATE_NEW_CONSOLE | windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_NEW_PROCESS_GROUP,
+	}
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Start()
+}

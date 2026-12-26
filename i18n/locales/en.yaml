@@ -15,6 +15,11 @@ msg:
         missing_port: "Attribute [mixed-port] or [port] is missing in the config file"
         write_running_failed: "Failed to write the running config: {{.Error}}"
         tun_without_admin: "TUN mode requires administrator privileges, please run Gohomo as administrator."
+        tun_permission_tool_missing: "setcap or pkexec not found. Please install libcap2-bin and polkit, or run manually:\n{{.Command}}"
+        tun_permission_failed: "Failed to grant permission to the core: {{.Error}}"
+        tun_permission_still_missing: "The authorization command finished, but the core still lacks CAP_NET_ADMIN. Make sure the filesystem supports extended attributes and AppArmor/SELinux is not blocking it."
+        tun_restart_failed: "Failed to restart as administrator: {{.Error}}"
+        unavailable: "The core file is unavailable; cannot restart. Check that the mihomo file in the data directory exists, is executable, and is intact."
   # 订阅
   subscription:
     bad_url: "Invalid subscription URL: {{.Error}}"
@@ -33,11 +38,13 @@ msg:
     write_failed: "Failed to write the core config: {{.Error}}"
     unusable: "The subscription content cannot be used as a core config, the previous config was kept: {{.Error}}"
     updated: "Subscription [{{.Name}}] updated"
-    edit_warning: "This config is maintained automatically by subscription [{{.Name}}]; manual edits will be overwritten the next time the subscription updates.\n\nFor changes you want to keep, use \"core-override\" instead.\n\nOpen the file anyway?"
   # 提示消息
   info:
     no_update: "You are using the latest version."
     update_available: "New version available: {{.Version}}\nDo you want to download it?"
+    tun_grant_permission: "TUN mode requires the core to have network admin permission (CAP_NET_ADMIN).\n\nGrant it now? An administrator authentication dialog will appear; this is needed only once."
+    tun_restart_as_admin: "TUN mode requires administrator privileges.\n\nRestart Gohomo as administrator? A UAC prompt will appear."
+    tun_permission_fallback: "TUN permission is not available, so system proxy mode is used for this run. You can enable TUN again from the tray menu and follow the prompt to authorize it."
     about: |-
       Name: {{.Name}}
       Description: {{.Description}}
@@ -55,43 +62,56 @@ tray:
   core_status:
     running: "Running"
     stopped: "Stopped"
+  core_version:
+    unknown: "version unknown"
+    unavailable: "core unavailable"
   proxy_mode:
     title: "Proxy Mode"
     options:
       close: "Close"
-      system: "System"
-      tun: "TUN"
+      system: "System Proxy"
+      tun: "TUN Mode"
   run_mode:
     title: "Run Mode"
     options:
-      rule: "Rule"
-      global: "Global"
-      direct: "Direct"
+      rule: "Rule Mode"
+      global: "Global Mode"
+      direct: "Direct Mode"
   restart_core: "Restart Core"
-  edit_config: "Edit Config"
+  restart_core_pending: "{{.Title}} · restart to apply"
+  edit_config: "Edit Core Config"
+  view_config: "View Core Config"
+  edit_override: "Edit Override Config"
+  config_manage:
+    title: "Configuration"
   subscription:
     title: "Subscription"
     none: "No Subscription"
+    none_active: "Disabled"
     update: "Update Subscription"
   core_dashboard:
-    title: "Core Dashboard"
+    title: "Dashboard"
     options:
-      local_ui: "Local UI"
-      official_ui: "Official UI"
-      yacd_ui: "YACD UI"
-      zash_ui: "zashboard UI"
-  app_config: "App Config"
+      local_ui: "Local Panel"
+      official_ui: "Official Panel"
+      yacd_ui: "YACD"
+      zash_ui: "Zashboard"
+  app_config: "App Settings"
   open:
-    title: "Open"
+    title: "Work Directory"
     options:
-      work_dir: "Work Directory"
-      powershell: "PowerShell"
-      cmd: "Command Prompt"
+      work_dir: "Open Work Directory"
+      powershell: "Open in PowerShell"
+      cmd: "Open in Command Prompt"
+      terminal: "Open in Terminal"
   more:
     title: "More"
     options:
       auto_start: "Auto Start"
       core_log: "Log Core Output"
-      check_update: "Check Update"
+      check_update: "Check for Updates"
       about: "About"
+  language:
+    title: "Language"
+    auto: "Auto Detect"
   exit: "Exit"

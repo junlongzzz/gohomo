@@ -33,7 +33,15 @@ type AppConfig struct {
 	ProxyMode      string               `yaml:"proxy-mode" mapstructure:"proxy-mode"`             // 代理模式 close-关闭 system-系统 tun-tun(需要管理员权限运行)
 	CoreLogEnabled bool                 `yaml:"core-log-enabled" mapstructure:"core-log-enabled"` // 是否启用记录核心日志
 	CoreRunMode    string               `yaml:"core-run-mode" mapstructure:"core-run-mode"`       // 运行模式 rule-规则 global-全局 direct-直连
-	CoreOverride   map[string]any       `yaml:"core-override" mapstructure:"core-override"`       // 核心覆盖配置
+	Language       string               `yaml:"language" mapstructure:"language"`                 // 界面语言 auto-跟随系统 或 locales 目录中的语言代码（zh/en）
+	// CoreOverride 是旧版内联在 gohomo.yaml 里的核心覆写，已废弃。
+	// 新配置统一使用独立的 config.override.yaml（CoreOverrideFile）；
+	// 该字段只用于尚未迁移的旧配置，写入时为空则省略
+	CoreOverride map[string]any `yaml:"core-override,omitempty" mapstructure:"core-override"`
+	// CoreOverrideFile 独立覆写文件 config.override.yaml 的内容。
+	// yaml:"-" 保证它永远不会被写回 gohomo.yaml；但它是配置快照的一部分，
+	// 参与 reloadFromDisk / diffApply 的 DeepEqual 比较，因此文件变化能被自动感知
+	CoreOverrideFile map[string]any `yaml:"-" mapstructure:"-"` // 独立覆写文件内容
 }
 
 // SubscriptionConfig 一份订阅配置。多个订阅中最多启用一个（normalizeAppConfig 保证），
@@ -83,6 +91,12 @@ func WithCoreLogEnabled(coreLogEnabled bool) AppConfigOption {
 func WithAutoStart(autoStart bool) AppConfigOption {
 	return func(config *AppConfig) {
 		config.AutoStart = autoStart
+	}
+}
+
+func WithLanguage(language string) AppConfigOption {
+	return func(config *AppConfig) {
+		config.Language = language
 	}
 }
 
@@ -139,13 +153,14 @@ const (
 	CoreRunModeRule   = "rule"
 	CoreRunModeGlobal = "global"
 	CoreRunModeDirect = "direct"
+
+	// LanguageAuto 界面语言跟随系统检测
+	LanguageAuto = "auto"
 )
 
 var (
-	//go:embed static/icon.ico
-	trayIcon []byte // 托盘图标
 	//go:embed static/icon.png
-	notificationIcon []byte // 通知图标
+	notificationIcon []byte // 通知图标（各平台通用）
 
 	appConfigPath    string                    // 应用配置文件路径
 	appConfig        atomic.Pointer[AppConfig] // 当前生效的应用配置
@@ -158,12 +173,23 @@ func initAppConfig() {
 	// 设置通知展示程序名称
 	beeep.AppName = AppName
 
+	// 覆写文件路径必须先于任何一次 parseAppConfig 初始化
+	initCoreOverridePath()
+
 	appConfigPath = filepath.Join(dataDir, "gohomo.yaml")
 	if !isFileExist(appConfigPath) {
 		// 不存在则写入一份默认配置作为模板，方便用户照着改
 		if err := writeAppConfig(appConfigPath, defaultAppConfig()); err != nil {
 			log.Println("Failed to create app config:", err)
 		}
+	}
+
+	// 旧版内联 core-override 迁移到独立覆写文件。
+	// 独立文件已有内容时不自动合并，保留兼容读取并记录日志
+	if migrated, err := migrateInlineCoreOverride(appConfigPath, coreOverrideFilePath); err != nil {
+		log.Println("Failed to migrate inline core-override:", err)
+	} else if migrated {
+		log.Println("Migrated inline core-override to", coreOverrideFilePath)
 	}
 
 	appConfigViper = viper.NewWithOptions(viper.KeyDelimiter("::"))
@@ -183,6 +209,11 @@ func initAppConfig() {
 	}
 	appConfig.Store(cfg)
 
+	// 按配置切换界面语言，确保后续核心启动提示与托盘菜单使用选定语言
+	if I != nil {
+		I.SetActiveLanguage(cfg.Language)
+	}
+
 	// 同步开机自启动注册表项
 	if isAutoStartEnabled() != cfg.AutoStart {
 		if err = setAutoStart(cfg.AutoStart); err != nil {
@@ -200,7 +231,7 @@ func defaultAppConfig() *AppConfig {
 		ProxyMode:      ProxyModeSystem,
 		CoreLogEnabled: false,
 		CoreRunMode:    CoreRunModeRule,
-		CoreOverride:   make(map[string]any),
+		Language:       LanguageAuto,
 		Subscriptions:  []SubscriptionConfig{},
 	}
 }
@@ -222,6 +253,23 @@ func parseAppConfig() (*AppConfig, error) {
 	// 这两块因此改从原始 YAML 重新取，其余字段仍交给 viper（它提供了默认值与环境变量等能力）
 	if err := restoreCaseSensitiveFields(cfg); err != nil {
 		log.Println("Failed to restore case-sensitive app config fields, using viper values:", err)
+	}
+
+	// 独立覆写文件（可选）。读取失败时保留上一份生效内容：
+	// 编辑过程中的半成品不应该把已经生效的覆写清掉；启动阶段还没有上一份，视为无覆写
+	if fileOverride, err := readCoreOverrideFile(); err != nil {
+		log.Println("Failed to load core override file, keeping previous override:", err)
+		if current := getAppConfig(); current != nil {
+			cfg.CoreOverrideFile = current.CoreOverrideFile
+		}
+	} else {
+		cfg.CoreOverrideFile = fileOverride
+		if len(fileOverride) > 0 {
+			log.Println("Core override file loaded:", coreOverrideFilePath)
+		}
+	}
+	if len(cfg.CoreOverride) > 0 && len(cfg.CoreOverrideFile) > 0 {
+		log.Println("Both core-override and config.override.yaml are set; the file takes precedence on duplicate keys")
 	}
 
 	normalizeAppConfig(cfg)
@@ -275,7 +323,16 @@ func restoreCaseSensitiveFields(config *AppConfig) error {
 func normalizeAppConfig(config *AppConfig) {
 	config.ProxyMode = strings.ToLower(strings.TrimSpace(config.ProxyMode))
 	config.CoreRunMode = strings.ToLower(strings.TrimSpace(config.CoreRunMode))
+	config.Language = normalizeLanguagePreference(config.Language)
 	normalizeSubscriptions(config)
+}
+
+// normalizeLanguagePreference 规范化语言配置；i18n 未初始化时回退 auto
+func normalizeLanguagePreference(pref string) string {
+	if I == nil {
+		return LanguageAuto
+	}
+	return I.NormalizeLanguagePreference(pref)
 }
 
 // normalizeSubscriptions 清洗订阅列表：去空白、丢弃无 URL 的项、按名称去重，
@@ -473,8 +530,7 @@ func mergeYAMLNode(node, want *yaml.Node, path []string) bool {
 			if idx < 0 {
 				continue // 磁盘上没有的字段，稍后由重排补进来
 			}
-			// 空映射/空序列表示"程序对该字段没有意见"，保留磁盘原样：
-			// core-override 在内存里常常是 {}，但磁盘上可能有用户写的整段 provider 配置
+			// 空映射/空序列表示"程序对该字段没有意见"，保留磁盘原样
 			if isEmptyYAMLNode(wv) {
 				continue
 			}
@@ -538,7 +594,7 @@ var yamlSequenceIdentities = map[string]string{
 }
 
 // pruneUnknownTopLevelKeys 删掉磁盘上存在、但程序不认识的顶层 key（拼写错误、废弃字段）。
-// 只处理顶层：嵌套内容属于用户的自由发挥（core-override 整段都是），不能替用户裁剪
+// 只处理顶层：嵌套内容属于用户的自由发挥，不能替用户裁剪
 func pruneUnknownTopLevelKeys(disk, want *yaml.Node) {
 	if disk.Kind != yaml.MappingNode || want.Kind != yaml.MappingNode {
 		return
@@ -684,6 +740,33 @@ func yamlNodesEqual(a, b *yaml.Node) bool {
 	}
 }
 
+// applyStartupOptions 应用一次性启动参数。
+// Windows 以管理员身份重启后会带 --enable-tun：由新实例自己把模式写入配置，
+// 旧实例在 UAC 结果未知时不能提前改盘（用户取消 UAC 时必须保持原状）。
+func applyStartupOptions() {
+	if !hasCommandLineFlag(argEnableTun) {
+		return
+	}
+	if !canRunTun() {
+		log.Println("Ignore --enable-tun: administrator privileges are required")
+		return
+	}
+
+	appConfigMutex.Lock()
+	defer appConfigMutex.Unlock()
+
+	cfg := *getAppConfig()
+	if cfg.ProxyMode == ProxyModeTun {
+		return
+	}
+	cfg.ProxyMode = ProxyModeTun
+	if err := writeAppConfig(appConfigPath, &cfg); err != nil {
+		log.Println("Failed to write app config:", err)
+		return
+	}
+	appConfig.Store(&cfg)
+}
+
 // changeAppConfig 唯一的"主动修改配置"入口（托盘点击等 UI 触发）
 // 流程：拷贝当前配置 → 应用 option → 写盘 → applyAppConfig（store + 应用生效 + 刷新菜单）
 // 写盘失败则不更新内存，避免内存/磁盘分裂；写盘成功后 fsnotify 反弹会被 reloadFromDisk 用 DeepEqual 跳过
@@ -728,8 +811,12 @@ func applyAppConfig(newCfg *AppConfig, reportErrors bool) {
 
 // diffApply 按字段差异应用生效
 // 关键优化：close↔system 切换不重启核心，只调系统代理；
-// 仅在 CoreRunMode / CoreOverride 变化、或切换 TUN 模式时才必须重启核心
+// 仅在 CoreRunMode / 覆写（独立覆写文件，或尚未迁移的旧版内联覆写）、或切换 TUN 模式时才必须重启核心
 func diffApply(old, new *AppConfig, notify bool) {
+	if old.Language != new.Language && I != nil {
+		// 先切换 i18n 生效语言，随后 updateTrayMenu 会刷新全部菜单文案
+		I.SetActiveLanguage(new.Language)
+	}
 	if old.AutoStart != new.AutoStart {
 		if err := setAutoStart(new.AutoStart); err != nil {
 			log.Println("Failed to set auto start:", err)
@@ -755,9 +842,13 @@ func diffApply(old, new *AppConfig, notify bool) {
 	reportErrors := subscriptionEnabledChanged
 	subscriptionEnabledChanged = false
 
-	// CoreRunMode/CoreOverride 改了 → 必须重启核心；TUN 是核心的 feature，所以切换 TUN 也要重启
+	// CoreRunMode / 覆写改了 → 必须重启核心；TUN 是核心的 feature，所以切换 TUN 也要重启。
+	// CoreOverrideFile 来自 config.override.yaml，用户保存文件后 reloadFromDisk 会把它
+	// 读进新快照，这里据此重启核心，不需要单独的 reload 路径。
+	// CoreOverride 是尚未迁移的旧版内联写法，保留比较以兼容旧配置
 	coreRestart := old.CoreRunMode != new.CoreRunMode ||
 		!reflect.DeepEqual(old.CoreOverride, new.CoreOverride) ||
+		!reflect.DeepEqual(old.CoreOverrideFile, new.CoreOverrideFile) ||
 		(old.ProxyMode == ProxyModeTun) != (new.ProxyMode == ProxyModeTun)
 	if coreRestart {
 		applyCoreConfigChange(new, notify)
@@ -789,6 +880,15 @@ func diffApply(old, new *AppConfig, notify bool) {
 // reportErrors 语义与 diffApply 一致：后台订阅刷新传 false，失败只记日志；
 // 否则自动刷新拿到一份语义不可用的配置时，每次启动都会弹一个用户没触发过的框
 func applyCoreConfigChange(cfg *AppConfig, reportErrors bool) {
+	// 核心文件被删除/替换成不可用文件时，不要先停掉仍在运行的旧核心；
+	// 保留旧核心比"停掉后起不来"更安全，用户修好文件后可以再重启
+	if _, ok := getCoreFileVersion(); !ok {
+		log.Println("Core file unavailable, skip restarting core")
+		if reportErrors {
+			go messageBoxAlert(AppName, I.TranSys("msg.error.core.config.unavailable", nil))
+		}
+		return
+	}
 	if err := loadCoreConfig(); err != nil {
 		// 加载失败：旧核心仍在跑旧配置，代理保持原状不动
 		log.Println("Failed to load core config:", err)
@@ -843,32 +943,104 @@ func refreshSystemProxy(cfg *AppConfig) {
 	}
 }
 
-func watchAppConfig() {
-	var debounceTimer *time.Timer
+// watchConfigFiles 监听 gohomo.yaml 与 config.override.yaml。
+// 两者是同一份配置快照的两个输入：任一保存后都重新解析、比较，由 diffApply 决定是否重启核心
+func watchConfigFiles() {
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		log.Println("Failed to watch config files:", err)
+		return
+	}
 
-	// OnConfigChange 由 viper 内部单一 fsnotify goroutine 串行调用
-	appConfigViper.OnConfigChange(func(e fsnotify.Event) {
-		if e.Op != fsnotify.Write {
+	// 监听配置文件所在目录，而不是文件本身：
+	// Linux 桌面编辑器（gedit、VS Code、vim 等）保存时大多是"写临时文件 → 改名覆盖"，
+	// 原文件的 inode 会被替换。直接监听文件只能收到一次事件，之后 watch 就跟着旧 inode
+	// 一起失效；监听目录则每次保存都能收到新文件产生的 CREATE/RENAME。
+	// 同时不用 viper.WatchConfig（v1.21.0 内部也是监听目录，但仍有两个硬伤）：
+	//   - 配置文件被 Remove 后它的事件循环直接 return，之后热重载永久失效，
+	//     "先删后建"的保存方式会正好触发这条路径；
+	//   - 它只在 Write/Create 时回调，若回调再按 Write 过滤会漏掉编辑器 rename 覆盖
+	//     产生的 Create，所以这里自己收全部相关事件，不依赖它的语义。
+	// 两个文件目前同在 data 目录，按目录去重后通常只注册一次；
+	// 这样将来覆写文件挪到别的目录也不会静默漏听
+	watchedDirs := make(map[string]struct{}, 2)
+	for _, path := range []string{appConfigPath, coreOverrideFilePath} {
+		watchedDirs[filepath.Dir(path)] = struct{}{}
+	}
+	for dir := range watchedDirs {
+		if err = watcher.Add(dir); err != nil {
+			log.Println("Failed to watch config files:", err)
+			_ = watcher.Close()
 			return
 		}
-		// 尾随防抖：每次事件都重置 timer，500ms 内无新事件才真正执行
-		// 避免 Windows 上 fsnotify 对一次写入触发两次事件时丢掉最终状态
-		if debounceTimer != nil {
-			debounceTimer.Stop()
-		}
-		debounceTimer = time.AfterFunc(500*time.Millisecond, reloadFromDisk)
-	})
+	}
 
-	appConfigViper.WatchConfig()
+	go func() {
+		defer watcher.Close()
+
+		var debounceTimer *time.Timer
+		// 尾随防抖：每次事件都重置 timer，500ms 内无新事件才真正执行。
+		// 一次保存通常会产生多个事件（临时文件写入、改名、属性变化），防抖后只 reload 一次。
+		scheduleReload := func() {
+			if debounceTimer != nil {
+				debounceTimer.Stop()
+			}
+			debounceTimer = time.AfterFunc(500*time.Millisecond, reloadFromDisk)
+		}
+
+		watchedPaths := []string{filepath.Clean(appConfigPath), filepath.Clean(coreOverrideFilePath)}
+		// Windows 路径不区分大小写，事件名与配置路径可能仅大小写不同；
+		// Linux/macOS 必须保持大小写敏感比较，否则会误匹配同目录下的另一个文件
+		matchesConfig := func(name string) bool {
+			name = filepath.Clean(name)
+			for _, path := range watchedPaths {
+				if runtime.GOOS == "windows" {
+					if strings.EqualFold(name, path) {
+						return true
+					}
+				} else if name == path {
+					return true
+				}
+			}
+			return false
+		}
+		for {
+			select {
+			case event, ok := <-watcher.Events:
+				if !ok {
+					return
+				}
+				if !matchesConfig(event.Name) {
+					continue
+				}
+				// Write：原地写入；Create：临时文件改名覆盖（Linux 编辑器常见）；
+				// Rename：原文件被改名备份；Remove：先删后建。
+				// 目录 watch 不会因 Remove 失效，防抖结束后重新读盘即可。
+				if event.Has(fsnotify.Write) || event.Has(fsnotify.Create) ||
+					event.Has(fsnotify.Rename) || event.Has(fsnotify.Remove) {
+					scheduleReload()
+				}
+			case err, ok := <-watcher.Errors:
+				if !ok {
+					return
+				}
+				log.Println("Config watcher error:", err)
+			}
+		}
+	}()
 }
 
-// reloadFromDisk fsnotify 防抖触发：重读 yaml 跟内存对比，不同就走 applyAppConfig
+// reloadFromDisk fsnotify 防抖触发：重读 gohomo.yaml 与 config.override.yaml，
+// 跟内存快照对比，不同就走 applyAppConfig。
 // 程序自己写盘（changeAppConfig）也会触发 fsnotify，但 reload 后跟内存一致会被 DeepEqual 跳过
-// 所以本函数只服务"用户外部编辑 yaml"的场景
+// 所以本函数只服务"用户外部编辑配置文件"的场景
 func reloadFromDisk() {
 	appConfigMutex.Lock()
 	defer appConfigMutex.Unlock()
 
+	if appExiting.Load() {
+		return
+	}
 	cfg, err := parseAppConfig()
 	if err != nil {
 		log.Println("Failed to reload app config:", err)
@@ -949,17 +1121,23 @@ func needsConfigRewrite() bool {
 		}
 	}
 
-	// 获取结构体 mapstructure tag 作为合法 key 集合
+	// 获取结构体 mapstructure tag 作为合法 key 集合。
+	// "-" 是仅存在于内存的字段（如来自 config.override.yaml 的 CoreOverrideFile），
+	// 不属于 gohomo.yaml 的合法 key，不能参与比对
 	structFields := make(map[string]struct{})
 	t := reflect.TypeOf(AppConfig{})
 	for i := range t.NumField() {
-		if tag, ok := t.Field(i).Tag.Lookup("mapstructure"); ok && tag != "" {
+		if tag, ok := t.Field(i).Tag.Lookup("mapstructure"); ok && tag != "" && tag != "-" {
 			structFields[tag] = struct{}{}
 		}
 	}
 
 	// 检查结构体字段是否全部存在于文件中
 	for k := range structFields {
+		if k == "core-override" {
+			// 已废弃：新配置不再写入，只有尚未迁移的旧配置才可能包含它
+			continue
+		}
 		if _, ok := fileKeys[k]; !ok {
 			return true
 		}
