@@ -1,6 +1,6 @@
 # Gohomo
 
-<img src="./logo.png" width="128" alt="logo">
+<img src="./static/logo.png" width="128" alt="logo">
 
 **Wrapper for [Mihomo](https://github.com/MetaCubeX/mihomo) written in [Golang](https://go.dev), supporting Windows and Linux.**
 

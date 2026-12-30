@@ -158,8 +158,13 @@ const (
 )
 
 var (
-	//go:embed static/icon.png
-	notificationIcon []byte // 通知图标（各平台通用）
+	// 通知图标：按代理模式取对应模式图标（beeep 在 Windows/Linux 均支持 PNG 字节）
+	//go:embed static/icon-close.png
+	notificationIconClose []byte
+	//go:embed static/icon-system.png
+	notificationIconSystem []byte
+	//go:embed static/icon-tun.png
+	notificationIconTun []byte
 
 	appConfigPath    string                    // 应用配置文件路径
 	appConfig        atomic.Pointer[AppConfig] // 当前生效的应用配置

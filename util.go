@@ -172,13 +172,16 @@ func messageBoxConfirm(title, content string) bool {
 	return messageBox(title, content, true)
 }
 
-// 发送通知
+// 发送通知；图标跟随当前代理模式（关闭/系统/TUN 各用对应角标图标）
 func sendNotification(message string) {
-	var icon any
-	if notificationIcon != nil {
-		icon = notificationIcon
-	} else {
-		icon = ""
+	var icon any = notificationIconClose
+	if cfg := getAppConfig(); cfg != nil {
+		switch cfg.ProxyMode {
+		case ProxyModeSystem:
+			icon = notificationIconSystem
+		case ProxyModeTun:
+			icon = notificationIconTun
+		}
 	}
 	if err := beeep.Notify(AppName, message, icon); err != nil {
 		log.Printf("Failed to send notification: %v\n", err)
