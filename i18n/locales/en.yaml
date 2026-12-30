@@ -4,6 +4,8 @@ msg:
   error:
     already_running: "Another instance of Gohomo is running."
     write_pid_file: "Failed to write pid file: {{.Error}}"
+    update:
+      failed: "Update failed: {{.Error}}"
     core:
       start_failed: "Failed to start core"
       restart_failed: "Failed to restart core"
@@ -41,7 +43,16 @@ msg:
   # 提示消息
   info:
     no_update: "You are using the latest version."
-    update_available: "New version available: {{.Version}}\nDo you want to download it?"
+    update_dev_build: "This is a development build without a version tag, so automatic updates are disabled."
+    update_downloading: "Downloading update {{.Version}}..."
+    update_window_title: "Gohomo Update"
+    update_progress_heading: "Downloading update {{.Version}}"
+    update_preparing: "Preparing download..."
+    update_progress_detail: "{{.Percent}}% ({{.Downloaded}} / {{.Total}})"
+    update_progress_detail_unknown: "Downloaded {{.Downloaded}}"
+    update_cancel: "Cancel"
+    update_canceled: "Update canceled."
+    update_available: "New version available: {{.Version}} (current: {{.Current}})\nDownload and update now? Gohomo will restart automatically after updating."
     tun_grant_permission: "TUN mode requires the core to have network admin permission (CAP_NET_ADMIN).\n\nGrant it now? An administrator authentication dialog will appear; this is needed only once."
     tun_restart_as_admin: "TUN mode requires administrator privileges.\n\nRestart Gohomo as administrator? A UAC prompt will appear."
     tun_permission_fallback: "TUN permission is not available, so system proxy mode is used for this run. You can enable TUN again from the tray menu and follow the prompt to authorize it."
@@ -110,6 +121,8 @@ tray:
       auto_start: "Auto Start"
       core_log: "Log Core Output"
       check_update: "Check for Updates"
+      check_update_progress: "Downloading update {{.Percent}}% ({{.Downloaded}}/{{.Total}})"
+      check_update_downloading: "Downloading update {{.Downloaded}}"
       about: "About"
   language:
     title: "Language"

@@ -104,6 +104,9 @@ func main() {
 
 	// 初始化临时文件目录并清理上次运行遗留的临时文件
 	initTempDir()
+	// 清理上次自更新可能遗留的未完成文件与旧版本备份
+	cleanupUpdateLeftovers()
+	go cleanupUpdateBackup()
 	// 初始化应用配置
 	initAppConfig()
 	// 修正通知激活器注册信息（Windows 下避免与同机其他 go-toast 程序冲突）

@@ -3,10 +3,8 @@ package main
 import (
 	"bytes"
 	_ "embed"
-	"encoding/json"
 	"fmt"
 	"log"
-	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -129,10 +127,6 @@ func WithEnabledSubscription(name string) AppConfigOption {
 	}
 }
 
-type GitHubRelease struct {
-	TagName string `json:"tag_name"`
-}
-
 const (
 	// AppName 程序名称
 	AppName = "Gohomo"
@@ -168,7 +162,6 @@ var (
 
 	appConfigPath    string                    // 应用配置文件路径
 	appConfig        atomic.Pointer[AppConfig] // 当前生效的应用配置
-	appUpdateRunning atomic.Bool               // 防止并发检查更新
 	appConfigMutex   sync.Mutex                // 串行化配置变更（changeAppConfig / reloadFromDisk / 手动重启核心）
 )
 
@@ -998,52 +991,6 @@ func reloadFromDisk() {
 	}
 	// 用户手改 yaml 属于被动编辑：其中的订阅有问题时应记日志而非弹模态框
 	applyAppConfig(cfg, false)
-}
-
-func checkAppUpdate() {
-	if !appUpdateRunning.CompareAndSwap(false, true) {
-		return // 已有更新检查在进行中
-	}
-	defer appUpdateRunning.Store(false)
-
-	client := newHTTPClient(15 * time.Second)
-	req, err := http.NewRequest("GET", fmt.Sprintf("%s/releases/latest", AppGitHubRepoApi), nil)
-	if err != nil {
-		go messageBoxAlert(AppName, fmt.Sprintf("Failed to check update: %v", err))
-		return
-	}
-	// GitHub API 拒绝无 UA 的请求
-	req.Header.Set("User-Agent", AppName)
-	req.Header.Set("Accept", "application/vnd.github+json")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		go messageBoxAlert(AppName, fmt.Sprintf("Failed to check update: %v", err))
-		return
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		go messageBoxAlert(AppName, fmt.Sprintf("Update check failed: HTTP %d", resp.StatusCode))
-		return
-	}
-
-	var release GitHubRelease
-	if err = json.NewDecoder(resp.Body).Decode(&release); err != nil {
-		go messageBoxAlert(AppName, fmt.Sprintf("Failed to read response: %v", err))
-		return
-	}
-
-	latestVersion := release.TagName
-	if latestVersion != "" && version != "" && latestVersion != version {
-		if messageBoxConfirm(AppName, I.TranSys("msg.info.update_available", map[string]any{"Version": latestVersion})) {
-			downloadUrl := fmt.Sprintf("%s/releases/download/%s/gohomo-%s-%s-%s.zip", AppGitHubRepo, latestVersion, runtime.GOOS, runtime.GOARCH, latestVersion)
-			log.Println("Update package download url:", downloadUrl)
-			_ = shellOpen(downloadUrl)
-		}
-	} else {
-		go messageBoxAlert(AppName, I.TranSys("msg.info.no_update", nil))
-	}
 }
 
 // needsConfigRewrite 检查配置文件的 key 是否与 AppConfig 结构体一致

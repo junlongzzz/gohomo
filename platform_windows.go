@@ -293,6 +293,47 @@ func restartElevatedForTun() (launched bool, err error) {
 	return true, nil
 }
 
+// startUpdatedInstance 启动刚替换好的新版本；--wait-instance 让新实例等待
+// 当前实例释放单实例锁后接管。过滤掉旧进程的代理环境变量，避免重启瞬间连错端口。
+func startUpdatedInstance(exePath string) error {
+	cmd := exec.Command(exePath, argWaitInstance)
+	cmd.Dir = filepath.Dir(exePath)
+	cmd.Env = updateRestartEnv()
+	cmd.SysProcAttr = &windows.SysProcAttr{
+		CreationFlags: windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_NO_WINDOW,
+		HideWindow:    true,
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
+// installUpdateAndRestart 用校验过的新二进制替换当前程序并启动新实例。
+// Windows 不能覆盖正在运行的 exe，但可以改名：先把 gohomo.exe 改名为 .old，
+// 再把 .new 改名为 gohomo.exe；任一步失败都回滚，避免留下坏主程序。
+// 运行中的 .old 无法自删，由新版本启动后的 cleanupUpdateBackup 清理。
+func installUpdateAndRestart(exePath, newPath string) error {
+	backupPath := exePath + updateBackupSuffix
+	if err := os.Remove(backupPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove old backup: %w", err)
+	}
+	if err := os.Rename(exePath, backupPath); err != nil {
+		return fmt.Errorf("backup current executable: %w", err)
+	}
+	if err := os.Rename(newPath, exePath); err != nil {
+		_ = os.Rename(backupPath, exePath)
+		return fmt.Errorf("replace executable: %w", err)
+	}
+	if err := startUpdatedInstance(exePath); err != nil {
+		_ = os.Remove(exePath)
+		_ = os.Rename(backupPath, exePath)
+		return fmt.Errorf("start new version: %w", err)
+	}
+	return nil
+}
+
 func setAutoStart(enable bool) error {
 	exePath, err := os.Executable()
 	if err != nil {

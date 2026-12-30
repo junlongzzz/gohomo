@@ -4,6 +4,8 @@ msg:
   error:
     already_running: "另一个 Gohomo 实例正在运行。"
     write_pid_file: "写入 PID 文件失败：{{.Error}}"
+    update:
+      failed: "更新失败：{{.Error}}"
     core:
       start_failed: "启动核心失败"
       restart_failed: "重启核心失败"
@@ -41,7 +43,16 @@ msg:
   # 提示消息
   info:
     no_update: "您使用的是最新版本。"
-    update_available: "新版本可用：{{.Version}}\n是否前往下载？"
+    update_dev_build: "当前为开发构建（未嵌入版本号），不支持自动更新。"
+    update_downloading: "正在下载更新 {{.Version}}……"
+    update_window_title: "Gohomo 更新"
+    update_progress_heading: "正在下载更新 {{.Version}}"
+    update_preparing: "正在准备下载…"
+    update_progress_detail: "{{.Percent}}%（{{.Downloaded}} / {{.Total}}）"
+    update_progress_detail_unknown: "已下载 {{.Downloaded}}"
+    update_cancel: "取消"
+    update_canceled: "更新已取消。"
+    update_available: "发现新版本：{{.Version}}（当前 {{.Current}}）\n是否立即下载并更新？更新完成后程序会自动重启。"
     tun_grant_permission: "TUN 模式需要核心具备网络管理权限（CAP_NET_ADMIN）。\n\n是否现在给核心授权？系统会弹出管理员认证窗口，只需授权一次。"
     tun_restart_as_admin: "TUN 模式需要管理员权限。\n\n是否以管理员身份重新启动 Gohomo？系统会弹出 UAC 确认窗口。"
     tun_permission_fallback: "尚未获得 TUN 所需的权限，本次运行已临时改用系统代理。你可以随时在托盘菜单中重新开启 TUN 并按提示完成授权。"
@@ -110,6 +121,8 @@ tray:
       auto_start: "开机自启"
       core_log: "记录核心日志"
       check_update: "检查更新"
+      check_update_progress: "正在下载更新 {{.Percent}}%（{{.Downloaded}}/{{.Total}}）"
+      check_update_downloading: "正在下载更新 {{.Downloaded}}"
       about: "关于"
   language:
     title: "语言"

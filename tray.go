@@ -127,6 +127,10 @@ var (
 		iconInitialized bool
 		language        string // 上次渲染菜单时使用的语言配置
 	}
+
+	// trayUpdateStatus 自更新下载时「检查更新」菜单项显示的进度文本（空串表示未在更新）。
+	// 读写都在 trayMenuMutex 内。
+	trayUpdateStatus string
 )
 
 // 初始化系统托盘
@@ -422,8 +426,13 @@ func onReady() {
 	trayMenu.More.CheckUpdate.Click(func() {
 		disableMenuItem(trayMenu.More.CheckUpdate)
 		go func() {
-			defer enableMenuItem(trayMenu.More.CheckUpdate)
-			checkAppUpdate()
+			if checkAppUpdate(setCheckUpdateProgress) {
+				// 新版本已安装并启动，退出当前实例完成交接
+				systray.Quit()
+				return
+			}
+			setCheckUpdateStatus("")
+			enableMenuItem(trayMenu.More.CheckUpdate)
 		}()
 	})
 
@@ -587,6 +596,52 @@ func checkedMenuItem(item *systray.MenuItem) bool {
 	return item.Checked()
 }
 
+// setCheckUpdateStatus 更新「检查更新」菜单项与托盘提示的状态文本；空串恢复默认标题。
+func setCheckUpdateStatus(status string) {
+	trayMenuMutex.Lock()
+	defer trayMenuMutex.Unlock()
+	trayUpdateStatus = status
+	applyCheckUpdateTitleLocked()
+	if status == "" {
+		systray.SetTooltip(AppName)
+	} else {
+		systray.SetTooltip(fmt.Sprintf("%s · %s", AppName, status))
+	}
+}
+
+// applyCheckUpdateTitleLocked 恢复/保持「检查更新」项标题；调用方必须持有 trayMenuMutex。
+func applyCheckUpdateTitleLocked() {
+	if trayMenu.More.CheckUpdate == nil {
+		return
+	}
+	if trayUpdateStatus == "" {
+		trayMenu.More.CheckUpdate.SetTitle(I.TranSys("tray.more.options.check_update", nil))
+		return
+	}
+	trayMenu.More.CheckUpdate.SetTitle(trayUpdateStatus)
+}
+
+// setCheckUpdateProgress 展示下载进度：菜单项与托盘提示显示百分比与已下载/总量。
+func setCheckUpdateProgress(downloaded, total int64) {
+	_, status := updateProgressText(downloaded, total)
+	setCheckUpdateStatus(status)
+}
+
+// formatByteSize 把字节数格式化为易读的 KB/MB/GB 文本。
+func formatByteSize(n int64) string {
+	if n < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	value := float64(n)
+	for _, unit := range []string{"KB", "MB", "GB"} {
+		value /= 1024
+		if value < 1024 || unit == "GB" {
+			return fmt.Sprintf("%.1f %s", value, unit)
+		}
+	}
+	return fmt.Sprintf("%d B", n)
+}
+
 func updateTrayMenu(appConfig *AppConfig) {
 	// 锁只护菜单状态，不涉及任何 I/O：调用方可能正持着 appConfigMutex，
 	// 在这里做慢操作会把整条配置链路一起拖住
@@ -602,6 +657,8 @@ func updateTrayMenu(appConfig *AppConfig) {
 		for _, it := range localizedTrayItems {
 			it.item.SetTitle(I.TranSys(it.id, nil))
 		}
+		// 语言切换会重置所有静态标题，正在下载的进度文本需要重新覆盖回去
+		applyCheckUpdateTitleLocked()
 	}
 	st.language = appConfig.Language
 

@@ -301,6 +301,50 @@ func restartElevatedForTun() (bool, error) {
 	return false, errors.New("restarting as administrator is not used on Linux")
 }
 
+// startUpdatedInstance 启动刚替换好的新版本；--wait-instance 让新实例等待
+// 当前实例释放单实例锁后接管。过滤掉旧进程的代理环境变量，避免重启瞬间连错端口。
+func startUpdatedInstance(exePath string) error {
+	cmd := exec.Command(exePath, argWaitInstance)
+	cmd.Dir = filepath.Dir(exePath)
+	cmd.Env = updateRestartEnv()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
+// installUpdateAndRestart 用校验过的新二进制替换当前程序并启动新实例。
+// Linux 允许替换/删除运行中的可执行文件：先把旧文件改名为 .old，再把 .new
+// 改名到原路径；启动新实例成功后直接删除 .old（旧进程仍持有已删除 inode），
+// 任一步失败都回滚。
+func installUpdateAndRestart(exePath, newPath string) error {
+	backupPath := exePath + updateBackupSuffix
+	if err := os.Remove(backupPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove old backup: %w", err)
+	}
+	if err := os.Rename(exePath, backupPath); err != nil {
+		return fmt.Errorf("backup current executable: %w", err)
+	}
+	if err := os.Rename(newPath, exePath); err != nil {
+		_ = os.Rename(backupPath, exePath)
+		return fmt.Errorf("replace executable: %w", err)
+	}
+	if err := os.Chmod(exePath, 0755); err != nil {
+		_ = os.Remove(exePath)
+		_ = os.Rename(backupPath, exePath)
+		return fmt.Errorf("set executable permission: %w", err)
+	}
+	if err := startUpdatedInstance(exePath); err != nil {
+		_ = os.Remove(exePath)
+		_ = os.Rename(backupPath, exePath)
+		return fmt.Errorf("start new version: %w", err)
+	}
+	_ = os.Remove(backupPath)
+	return nil
+}
+
 // autoStartFilePath 返回 XDG autostart 目录下的桌面入口文件路径。
 func autoStartFilePath() (string, error) {
 	dir, err := os.UserConfigDir()
