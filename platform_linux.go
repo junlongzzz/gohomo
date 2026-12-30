@@ -94,6 +94,9 @@ func sendShutdownSignal(pid int32) error {
 	return syscall.Kill(int(pid), syscall.SIGTERM)
 }
 
+// prepareNotifications 在 Linux 下无需处理：通知走 D-Bus，不存在 Windows 的 COM 激活器注册。
+func prepareNotifications() {}
+
 // shellOpen 用桌面默认程序打开 URL / 文件 / 目录。
 func shellOpen(target string) error {
 	if path, err := exec.LookPath("xdg-open"); err == nil {

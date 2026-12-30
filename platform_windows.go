@@ -7,6 +7,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -148,6 +149,36 @@ func sendShutdownSignal(pid int32) error {
 	}
 
 	return nil
+}
+
+// toastActivatorGUID 是 Gohomo 通知专用的 COM 激活器 GUID。
+// beeep 底层 go-toast v1 硬编码了库级默认 GUID {0F82E845-CB89-4039-BDBF-67CA33254C76}，
+// 同机其他基于 go-toast 的程序（本机是 Magpie）会把该 CLSID 的 LocalServer32
+// 注册成自己的 exe。若 Gohomo 通知继续指向默认 GUID，点击通知就会拉起那个程序。
+// 这里固定使用 Gohomo 自己的 GUID：点击通知找不到 COM 服务，保持无动作。
+const toastActivatorGUID = "{6E1D5A39-4B7C-4F2A-9C8E-2D3B7A1F5E90}"
+
+// prepareNotifications 在发送通知前修正通知激活器注册信息。
+// go-toast 的写入带"值已存在则跳过"逻辑，因此旧的冲突 GUID 必须在这里主动覆盖；
+// 同时清掉旧版本遗留的失效 IconUri，让本次通知重新写入当前图标路径。
+func prepareNotifications() {
+	key, _, err := registry.CreateKey(registry.CURRENT_USER,
+		`SOFTWARE\Classes\AppUserModelId\`+AppName,
+		registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		log.Println("Failed to prepare notification registration:", err)
+		return
+	}
+	defer key.Close()
+
+	current, _, err := key.GetStringValue("CustomActivator")
+	if err != nil || !strings.EqualFold(current, toastActivatorGUID) {
+		if err = key.SetStringValue("CustomActivator", toastActivatorGUID); err != nil {
+			log.Println("Failed to set notification activator GUID:", err)
+		}
+	}
+	// 旧版本可能把 IconUri 写成临时文件；go-toast 不会覆盖已有值，删掉后由通知逻辑重写
+	_ = key.DeleteValue("IconUri")
 }
 
 // shellOpen 用系统默认关联程序打开 URL / 文件 / 目录

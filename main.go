@@ -106,6 +106,8 @@ func main() {
 	initTempDir()
 	// 初始化应用配置
 	initAppConfig()
+	// 修正通知激活器注册信息（Windows 下避免与同机其他 go-toast 程序冲突）
+	prepareNotifications()
 	// 应用一次性启动参数（Windows 提权重启后切换 TUN）
 	applyStartupOptions()
 	// 确定核心程序与配置文件路径（订阅需要在此之前决定配置来源）
