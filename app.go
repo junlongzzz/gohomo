@@ -18,7 +18,6 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 	"github.com/gen2brain/beeep"
-	"github.com/spf13/viper"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -26,32 +25,32 @@ import (
 // $schema 作为文档元信息置顶，subscriptions 紧随其后（最常编辑，放最前便于查找），
 // 其余按功能分组排列
 type AppConfig struct {
-	Schema         string               `yaml:"$schema" mapstructure:"$schema"`                   // 配置文件模板
-	Subscriptions  []SubscriptionConfig `yaml:"subscriptions" mapstructure:"subscriptions"`       // 订阅列表，最多启用一个
-	AutoStart      bool                 `yaml:"auto-start" mapstructure:"auto-start"`             // 是否开机自动启动
-	ProxyByPass    []string             `yaml:"proxy-by-pass" mapstructure:"proxy-by-pass"`       // 代理白名单地址
-	ProxyMode      string               `yaml:"proxy-mode" mapstructure:"proxy-mode"`             // 代理模式 close-关闭 system-系统 tun-tun(需要管理员权限运行)
-	CoreLogEnabled bool                 `yaml:"core-log-enabled" mapstructure:"core-log-enabled"` // 是否启用记录核心日志
-	CoreRunMode    string               `yaml:"core-run-mode" mapstructure:"core-run-mode"`       // 运行模式 rule-规则 global-全局 direct-直连
-	Language       string               `yaml:"language" mapstructure:"language"`                 // 界面语言 auto-跟随系统 或 locales 目录中的语言代码（zh/en）
+	Schema         string               `yaml:"$schema"`                   // 配置文件模板
+	Subscriptions  []SubscriptionConfig `yaml:"subscriptions"`             // 订阅列表，最多启用一个
+	AutoStart      bool                 `yaml:"auto-start"`                // 是否开机自动启动
+	ProxyByPass    []string             `yaml:"proxy-by-pass"`             // 代理白名单地址
+	ProxyMode      string               `yaml:"proxy-mode"`                // 代理模式 close-关闭 system-系统 tun-tun(需要管理员权限运行)
+	CoreLogEnabled bool                 `yaml:"core-log-enabled"`          // 是否启用记录核心日志
+	CoreRunMode    string               `yaml:"core-run-mode"`             // 运行模式 rule-规则 global-全局 direct-直连
+	Language       string               `yaml:"language"`                  // 界面语言 auto-跟随系统 或 locales 目录中的语言代码（zh/en）
 	// CoreOverride 是旧版内联在 gohomo.yaml 里的核心覆写，已废弃。
 	// 新配置统一使用独立的 config.override.yaml（CoreOverrideFile）；
 	// 该字段只用于尚未迁移的旧配置，写入时为空则省略
-	CoreOverride map[string]any `yaml:"core-override,omitempty" mapstructure:"core-override"`
+	CoreOverride map[string]any `yaml:"core-override,omitempty"`
 	// CoreOverrideFile 独立覆写文件 config.override.yaml 的内容。
 	// yaml:"-" 保证它永远不会被写回 gohomo.yaml；但它是配置快照的一部分，
 	// 参与 reloadFromDisk / diffApply 的 DeepEqual 比较，因此文件变化能被自动感知
-	CoreOverrideFile map[string]any `yaml:"-" mapstructure:"-"` // 独立覆写文件内容
+	CoreOverrideFile map[string]any `yaml:"-"` // 独立覆写文件内容
 }
 
 // SubscriptionConfig 一份订阅配置。多个订阅中最多启用一个（normalizeAppConfig 保证），
 // 启用项决定核心配置的来源，未启用任何订阅时回退到手工维护的 data/config.yaml
 type SubscriptionConfig struct {
-	Name    string            `yaml:"name" mapstructure:"name"`                 // 显示名称，仅用于托盘菜单
-	URL     string            `yaml:"url,omitempty" mapstructure:"url"`         // 远程订阅地址
-	File    string            `yaml:"file,omitempty" mapstructure:"file"`       // 本地配置文件路径（相对路径基于 data 目录）
-	Enabled bool              `yaml:"enabled" mapstructure:"enabled"`           // 是否启用（全局最多一个为 true）
-	Headers map[string]string `yaml:"headers,omitempty" mapstructure:"headers"` // 自定义请求头，如 User-Agent；仅对远程地址有效
+	Name    string            `yaml:"name"`                 // 显示名称，仅用于托盘菜单
+	URL     string            `yaml:"url,omitempty"`        // 远程订阅地址
+	File    string            `yaml:"file,omitempty"`       // 本地配置文件路径（相对路径基于 data 目录）
+	Enabled bool              `yaml:"enabled"`              // 是否启用（全局最多一个为 true）
+	Headers map[string]string `yaml:"headers,omitempty"`    // 自定义请求头，如 User-Agent；仅对远程地址有效
 }
 
 // source 返回该订阅的源标识，用于日志（本地路径原样，远程地址脱敏）
@@ -164,7 +163,6 @@ var (
 
 	appConfigPath    string                    // 应用配置文件路径
 	appConfig        atomic.Pointer[AppConfig] // 当前生效的应用配置
-	appConfigViper   *viper.Viper              // 配置文件解析器
 	appUpdateRunning atomic.Bool               // 防止并发检查更新
 	appConfigMutex   sync.Mutex                // 串行化配置变更（changeAppConfig / reloadFromDisk / 手动重启核心）
 )
@@ -191,9 +189,6 @@ func initAppConfig() {
 	} else if migrated {
 		log.Println("Migrated inline core-override to", coreOverrideFilePath)
 	}
-
-	appConfigViper = viper.NewWithOptions(viper.KeyDelimiter("::"))
-	appConfigViper.SetConfigFile(appConfigPath)
 
 	cfg, err := parseAppConfig()
 	if err != nil {
@@ -238,21 +233,14 @@ func defaultAppConfig() *AppConfig {
 
 // parseAppConfig 从磁盘读取并规范化应用配置；不更新内存、不写盘
 func parseAppConfig() (*AppConfig, error) {
-	if err := appConfigViper.ReadInConfig(); err != nil {
+	raw, err := os.ReadFile(appConfigPath)
+	if err != nil {
 		return nil, err
 	}
+	// 先填默认值再覆盖：文件中缺失的字段保留默认
 	cfg := defaultAppConfig()
-	if err := appConfigViper.Unmarshal(cfg); err != nil {
+	if err = yaml.Unmarshal(raw, cfg); err != nil {
 		return nil, err
-	}
-
-	// viper 内部一律 strings.ToLower，会把两类"大小写有语义"的 key 毁掉：
-	//   - headers：HTTP 头名本身不敏感，但用户会看到自己的写法被改写并回写磁盘
-	//   - core-override：proxy-providers / rule-providers 的名称是字符串引用，
-	//     proxy-groups 的 use 与 rules 里写的是原名，小写化后直接断链
-	// 这两块因此改从原始 YAML 重新取，其余字段仍交给 viper（它提供了默认值与环境变量等能力）
-	if err := restoreCaseSensitiveFields(cfg); err != nil {
-		log.Println("Failed to restore case-sensitive app config fields, using viper values:", err)
 	}
 
 	// 独立覆写文件（可选）。读取失败时保留上一份生效内容：
@@ -277,47 +265,6 @@ func parseAppConfig() (*AppConfig, error) {
 
 	log.Println("App config loaded:", appConfigPath)
 	return cfg, nil
-}
-
-// caseSensitiveView 只声明需要保留原始大小写的字段，
-// 单独解析一份原始 YAML，避免影响 viper 的其他解析行为
-type caseSensitiveView struct {
-	Subscriptions []struct {
-		Name    string            `yaml:"name"`
-		Headers map[string]string `yaml:"headers"`
-	} `yaml:"subscriptions"`
-	CoreOverride map[string]any `yaml:"core-override"`
-}
-
-// restoreCaseSensitiveFields 用原始 YAML 覆盖被 viper 小写化的字段。
-// 只覆盖实际出现在文件里的项：缺失时保留 viper 的结果（通常是默认值/nil）
-func restoreCaseSensitiveFields(config *AppConfig) error {
-	raw, err := os.ReadFile(appConfigPath)
-	if err != nil {
-		return err
-	}
-	var view caseSensitiveView
-	if err = yaml.Unmarshal(raw, &view); err != nil {
-		return err
-	}
-
-	if view.CoreOverride != nil {
-		config.CoreOverride = view.CoreOverride
-	}
-
-	// 按名称对应回去：normalizeSubscriptions 之前名称还是原文，可以直接匹配
-	for i := range config.Subscriptions {
-		for _, sub := range view.Subscriptions {
-			if strings.TrimSpace(sub.Name) != strings.TrimSpace(config.Subscriptions[i].Name) {
-				continue
-			}
-			if sub.Headers != nil {
-				config.Subscriptions[i].Headers = sub.Headers
-			}
-			break
-		}
-	}
-	return nil
 }
 
 func normalizeAppConfig(config *AppConfig) {
@@ -956,11 +903,6 @@ func watchConfigFiles() {
 	// Linux 桌面编辑器（gedit、VS Code、vim 等）保存时大多是"写临时文件 → 改名覆盖"，
 	// 原文件的 inode 会被替换。直接监听文件只能收到一次事件，之后 watch 就跟着旧 inode
 	// 一起失效；监听目录则每次保存都能收到新文件产生的 CREATE/RENAME。
-	// 同时不用 viper.WatchConfig（v1.21.0 内部也是监听目录，但仍有两个硬伤）：
-	//   - 配置文件被 Remove 后它的事件循环直接 return，之后热重载永久失效，
-	//     "先删后建"的保存方式会正好触发这条路径；
-	//   - 它只在 Write/Create 时回调，若回调再按 Write 过滤会漏掉编辑器 rename 覆盖
-	//     产生的 Create，所以这里自己收全部相关事件，不依赖它的语义。
 	// 两个文件目前同在 data 目录，按目录去重后通常只注册一次；
 	// 这样将来覆写文件挪到别的目录也不会静默漏听
 	watchedDirs := make(map[string]struct{}, 2)
@@ -1102,8 +1044,8 @@ func checkAppUpdate() {
 // needsConfigRewrite 检查配置文件的 key 是否与 AppConfig 结构体一致
 // 返回 true 表示存在不一致，需要回写配置文件
 func needsConfigRewrite() bool {
-	// 用原始文件的顶层键，而不是 viper.AllSettings()：
-	// viper 会把值为空的字段（如 core-override: {}）从结果里过滤掉，
+	// 用原始文件的顶层键，而不是解析后的结构体：
+	// 结构体看不出来值为空的字段（如 core-override: {}）是否存在，
 	// 于是本函数会永远认为该字段缺失，每次启动都白重写一次文件
 	raw, err := os.ReadFile(appConfigPath)
 	if err != nil {
@@ -1121,14 +1063,17 @@ func needsConfigRewrite() bool {
 		}
 	}
 
-	// 获取结构体 mapstructure tag 作为合法 key 集合。
+	// 获取结构体 yaml tag 作为合法 key 集合。
 	// "-" 是仅存在于内存的字段（如来自 config.override.yaml 的 CoreOverrideFile），
 	// 不属于 gohomo.yaml 的合法 key，不能参与比对
 	structFields := make(map[string]struct{})
 	t := reflect.TypeOf(AppConfig{})
 	for i := range t.NumField() {
-		if tag, ok := t.Field(i).Tag.Lookup("mapstructure"); ok && tag != "" && tag != "-" {
-			structFields[tag] = struct{}{}
+		if tag, ok := t.Field(i).Tag.Lookup("yaml"); ok {
+			name, _, _ := strings.Cut(tag, ",")
+			if name != "" && name != "-" {
+				structFields[name] = struct{}{}
+			}
 		}
 	}
 

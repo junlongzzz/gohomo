@@ -187,7 +187,7 @@ func enableTunMode() {
 }
 
 // trayIconForProxyMode 返回代理模式对应的托盘图标：
-// 关闭使用原始图标，系统代理使用玫红，TUN 使用琥珀。
+// 关闭使用原始图标，系统代理与 TUN 在原始图标右下角叠加状态角标（蓝 #3B82F6 / 琥珀 #F59E0B）。
 func trayIconForProxyMode(proxyMode string) []byte {
 	switch proxyMode {
 	case ProxyModeSystem:
@@ -630,7 +630,7 @@ func updateTrayMenu(appConfig *AppConfig) {
 		trayMenu.ProxyMode.Tun.Check()
 	}
 
-	// 托盘图标随代理模式切换：关闭-原图，系统代理-玫红，TUN-琥珀
+	// 托盘图标随代理模式切换：关闭-原图，系统代理-蓝角标，TUN-琥珀角标
 	applyTrayIconLocked(appConfig.ProxyMode, false)
 
 	// 更改托盘运行模式选项

@@ -13,7 +13,6 @@ import (
 	"strings"
 	"unsafe"
 
-	"github.com/shirou/gopsutil/v4/process"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
@@ -26,9 +25,9 @@ const bypassSeparator = ";"
 //go:embed static/icon-close.ico
 var trayIcon []byte // 托盘图标：代理关闭（原始青色，Windows 使用 ICO）
 //go:embed static/icon-system.ico
-var trayIconSystem []byte // 托盘图标：系统代理（玫红）
+var trayIconSystem []byte // 托盘图标：系统代理（原始图标 + 蓝色角标 #3B82F6）
 //go:embed static/icon-tun.ico
-var trayIconTun []byte // 托盘图标：TUN 模式（琥珀）
+var trayIconTun []byte // 托盘图标：TUN 模式（原始图标 + 琥珀色角标 #F59E0B）
 
 // defaultBypassHosts 是 Windows 下默认的直连地址列表。
 var defaultBypassHosts = []string{
@@ -221,11 +220,7 @@ func canRunTun() bool {
 
 // coreProcessExecutable 返回运行中核心进程的可执行文件路径。
 func coreProcessExecutable(pid int32) (string, error) {
-	p := findProcessByPid(pid)
-	if p == nil {
-		return "", errors.New("process not found")
-	}
-	return p.Exe()
+	return processExecutable(pid)
 }
 
 // tunPermissionGrantSupported 表示是否支持在程序内直接授予权限。
@@ -314,13 +309,74 @@ func isAutoStartEnabled() bool {
 	return strings.EqualFold(val, expected)
 }
 
-// processNameMatches 判断进程是否就是核心进程。
-func processNameMatches(p *process.Process, name string) bool {
-	if p == nil || name == "" {
+// findProcessId 按进程名查找进程 id（不区分大小写），未找到返回 0。
+func findProcessId(processName string) int32 {
+	if processName == "" {
+		return 0
+	}
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return 0
+	}
+	defer windows.CloseHandle(snapshot)
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+		if strings.EqualFold(windows.UTF16ToString(entry.ExeFile[:]), processName) {
+			return int32(entry.ProcessID)
+		}
+	}
+	return 0
+}
+
+// isPidAlive 检查指定 pid 的进程是否还存活。
+func isPidAlive(pid int32) bool {
+	if pid <= 0 {
 		return false
 	}
-	n, err := p.Name()
-	return err == nil && strings.EqualFold(n, name)
+	// PROCESS_QUERY_LIMITED_INFORMATION 权限最低，普通权限进程也能查询
+	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		// 拒绝访问说明进程存在，只是当前权限不足以打开
+		return errors.Is(err, windows.ERROR_ACCESS_DENIED)
+	}
+	defer windows.CloseHandle(handle)
+	var code uint32
+	if err = windows.GetExitCodeProcess(handle, &code); err != nil {
+		return true
+	}
+	// 259 = STILL_ACTIVE
+	return code == 259
+}
+
+// processExecutable 返回指定 pid 进程的可执行文件完整路径。
+func processExecutable(pid int32) (string, error) {
+	if pid <= 0 {
+		return "", errors.New("invalid pid")
+	}
+	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(handle)
+	buf := make([]uint16, 1024)
+	size := uint32(len(buf))
+	if err = windows.QueryFullProcessImageName(handle, 0, &buf[0], &size); err != nil {
+		return "", err
+	}
+	return windows.UTF16ToString(buf[:size]), nil
+}
+
+// processNameMatches 判断指定 pid 的进程是否就是核心进程。
+func processNameMatches(pid int32, name string) bool {
+	if pid <= 0 || name == "" {
+		return false
+	}
+	exe, err := processExecutable(pid)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(filepath.Base(exe), name)
 }
 
 // coreBinaryMatches 判断文件名是否是可用的核心程序。

@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
-	"github.com/spf13/cast"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -288,10 +287,10 @@ func buildCoreConfig(baseConfig map[string]any, tempAppConfig *AppConfig) (map[s
 
 	tempConfig := &CoreConfig{}
 
-	if mixedPort := cast.ToInt(mergedConfig["mixed-port"]); mixedPort != 0 {
+	if mixedPort := asInt(mergedConfig["mixed-port"]); mixedPort != 0 {
 		tempConfig.MixedPort = mixedPort
 		tempConfig.HttpProxyPort = mixedPort
-	} else if port := cast.ToInt(mergedConfig["port"]); port != 0 {
+	} else if port := asInt(mergedConfig["port"]); port != 0 {
 		tempConfig.Port = port
 		tempConfig.HttpProxyPort = port
 	}
@@ -300,9 +299,9 @@ func buildCoreConfig(baseConfig map[string]any, tempAppConfig *AppConfig) (map[s
 		return nil, nil, errors.New(I.TranSys("msg.error.core.config.missing_port", nil))
 	}
 
-	tempConfig.AllowLan = cast.ToBool(mergedConfig["allow-lan"])
-	tempConfig.BindAddress = cast.ToString(mergedConfig["bind-address"])
-	tempConfig.ExternalController = cast.ToString(mergedConfig["external-controller"])
+	tempConfig.AllowLan = asBool(mergedConfig["allow-lan"])
+	tempConfig.BindAddress = asString(mergedConfig["bind-address"])
+	tempConfig.ExternalController = asString(mergedConfig["external-controller"])
 	return mergedConfig, tempConfig, nil
 }
 
@@ -324,8 +323,8 @@ func loadCoreConfig() error {
 	defer coreMutex.Unlock()
 
 	// 直接读取原始配置文件并解析为 map，保留 key 的大小写。
-	// 不走 viper.AllSettings()：viper 大小写不敏感会把 proxy-providers / rule-providers 等
-	// 自定义名称小写化，而 proxy-groups 的 use、rules 里的引用是原样字符串，会导致 provider 引用断链。
+	// proxy-providers / rule-providers 等自定义名称的大小写有语义，
+	// proxy-groups 的 use、rules 里的引用是原样字符串，小写化会导致 provider 引用断链。
 	raw, err := os.ReadFile(coreConfigPath)
 	if err != nil {
 		return errors.New(I.TranSys("msg.error.core.config.read_failed", map[string]any{"Error": err}))
@@ -345,9 +344,9 @@ func loadCoreConfig() error {
 	if getAppConfig().ProxyMode == ProxyModeTun && !canRunTun() {
 		return errors.New(I.TranSys("msg.error.core.config.tun_without_admin", nil))
 	}
-	tempConfig.Secret = cast.ToString(mergedConfig["secret"])
-	tempConfig.ExternalUi = cast.ToString(mergedConfig["external-ui"])
-	tempConfig.ExternalUiName = cast.ToString(mergedConfig["external-ui-name"])
+	tempConfig.Secret = asString(mergedConfig["secret"])
+	tempConfig.ExternalUi = asString(mergedConfig["external-ui"])
+	tempConfig.ExternalUiName = asString(mergedConfig["external-ui-name"])
 
 	if host, port, err := net.SplitHostPort(tempConfig.ExternalController); err == nil {
 		// 需要配置了外部控制器API时才能使用控制面板
@@ -592,13 +591,9 @@ func shutdownCore() {
 func stopCore() bool {
 	pid := coreActivePid.Load()
 
-	// 通过 PID 查找进程对象，验证是否为核心进程
-	if p := findProcessByPid(pid); p != nil {
-		if !processNameMatches(p, coreName) {
-			pid = 0 // PID 存活但不是核心进程，按名称兜底查找
-		}
-	} else {
-		pid = 0 // PID 已失效，按名称兜底查找
+	// 通过 PID 验证进程是否为核心进程
+	if pid <= 0 || !isPidAlive(pid) || !processNameMatches(pid, coreName) {
+		pid = 0 // PID 已失效或不是核心进程，按名称兜底查找
 	}
 
 	// PID 无效或不匹配，按程序名称兜底查找

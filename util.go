@@ -5,47 +5,12 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gen2brain/beeep"
-	"github.com/shirou/gopsutil/v4/process"
 )
-
-// 根据进程名称查找进程id
-func findProcessId(processName string) int32 {
-	if processName == "" {
-		return 0
-	}
-	processes, _ := process.Processes()
-	for _, p := range processes {
-		if processNameMatches(p, processName) {
-			return p.Pid
-		}
-	}
-	return 0
-}
-
-// 根据进程id查找进程对象
-func findProcessByPid(pid int32) *process.Process {
-	if pid <= 0 {
-		return nil
-	}
-	p, err := process.NewProcess(pid)
-	if err != nil {
-		return nil
-	}
-	return p
-}
-
-// 检查指定 pid 的进程是否还存活
-func isPidAlive(pid int32) bool {
-	if pid <= 0 {
-		return false
-	}
-	exists, _ := process.PidExists(pid)
-	return exists
-}
 
 // 尝试优雅的结束指定 pid 的进程，如未成功则强制结束
 func killProcessGracefully(pid int32) error {
@@ -81,10 +46,10 @@ func waitForProcessExit(pid int32, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 
 	for time.Now().Before(deadline) {
-		if exists, _ := process.PidExists(pid); !exists {
+		if !isPidAlive(pid) {
 			// 防止“刚退出又被自启动拉起”
 			time.Sleep(100 * time.Millisecond)
-			if exists2, _ := process.PidExists(pid); !exists2 {
+			if !isPidAlive(pid) {
 				return nil
 			}
 		}
@@ -92,6 +57,75 @@ func waitForProcessExit(pid int32, timeout time.Duration) error {
 	}
 
 	return fmt.Errorf("process %d still alive after %v", pid, timeout)
+}
+
+// asInt 把 YAML 解析出的任意值宽松地转成 int，无法转换时返回 0。
+// 与原先 cast.ToInt 兼容：兼容数字、可解析的字符串与布尔值
+func asInt(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case int8:
+		return int(n)
+	case int16:
+		return int(n)
+	case int32:
+		return int(n)
+	case int64:
+		return int(n)
+	case uint:
+		return int(n)
+	case uint8:
+		return int(n)
+	case uint16:
+		return int(n)
+	case uint32:
+		return int(n)
+	case uint64:
+		return int(n)
+	case float32:
+		return int(n)
+	case float64:
+		return int(n)
+	case bool:
+		if n {
+			return 1
+		}
+		return 0
+	case string:
+		if i, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64); err == nil {
+			return int(i)
+		}
+		if f, err := strconv.ParseFloat(strings.TrimSpace(n), 64); err == nil {
+			return int(f)
+		}
+	}
+	return 0
+}
+
+// asBool 把 YAML 解析出的任意值宽松地转成 bool，无法转换时返回 false
+func asBool(v any) bool {
+	switch b := v.(type) {
+	case bool:
+		return b
+	case string:
+		parsed, err := strconv.ParseBool(strings.TrimSpace(b))
+		return err == nil && parsed
+	default:
+		return asInt(v) != 0
+	}
+}
+
+// asString 把 YAML 解析出的任意值转成 string，nil 返回空串
+func asString(v any) string {
+	switch s := v.(type) {
+	case string:
+		return s
+	case nil:
+		return ""
+	default:
+		return fmt.Sprint(s)
+	}
 }
 
 // 判断文件是否存在

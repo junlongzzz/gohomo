@@ -17,7 +17,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/shirou/gopsutil/v4/process"
 	"golang.org/x/sys/unix"
 )
 
@@ -30,9 +29,9 @@ const capNetAdmin = 12
 //go:embed static/icon-close.png
 var trayIcon []byte // 托盘图标：代理关闭（原始青色，由 Windows 的 ICO 转换而来，保持两端观感一致）
 //go:embed static/icon-system.png
-var trayIconSystem []byte // 托盘图标：系统代理（玫红）
+var trayIconSystem []byte // 托盘图标：系统代理（原始图标 + 蓝色角标 #3B82F6）
 //go:embed static/icon-tun.png
-var trayIconTun []byte // 托盘图标：TUN 模式（琥珀）
+var trayIconTun []byte // 托盘图标：TUN 模式（原始图标 + 琥珀色角标 #F59E0B）
 
 // defaultBypassHosts 是 Linux 下默认的直连地址列表（CIDR 形式）。
 var defaultBypassHosts = []string{
@@ -362,24 +361,56 @@ func isAutoStartEnabled() bool {
 	return strings.Contains(string(content), fmt.Sprintf(`Exec="%s"`, exePath))
 }
 
-// processNameMatches 判断进程是否就是核心进程。
-// Linux 的 comm 会被截断到 15 字节，优先用 /proc/<pid>/exe 的 basename 比较。
-func processNameMatches(p *process.Process, name string) bool {
-	if p == nil || name == "" {
+// findProcessId 按进程名查找进程 id，未找到返回 0。
+func findProcessId(processName string) int32 {
+	if processName == "" {
+		return 0
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0
+	}
+	for _, entry := range entries {
+		pid, err := strconv.ParseInt(entry.Name(), 10, 32)
+		if err != nil || pid <= 0 {
+			continue
+		}
+		if processNameMatches(int32(pid), processName) {
+			return int32(pid)
+		}
+	}
+	return 0
+}
+
+// isPidAlive 检查指定 pid 的进程是否还存活。
+func isPidAlive(pid int32) bool {
+	if pid <= 0 {
 		return false
 	}
-	if exe, err := p.Exe(); err == nil && exe != "" {
+	err := unix.Kill(int(pid), 0)
+	return err == nil || errors.Is(err, unix.EPERM)
+}
+
+// processNameMatches 判断指定 pid 的进程是否就是核心进程。
+// Linux 的 comm 会被截断到 15 字节，优先用 /proc/<pid>/exe 的 basename 比较。
+func processNameMatches(pid int32, name string) bool {
+	if pid <= 0 || name == "" {
+		return false
+	}
+	exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+	if err == nil && exe != "" {
 		exe = strings.TrimSuffix(exe, " (deleted)")
 		return filepath.Base(exe) == name
 	}
-	comm, err := p.Name()
+	comm, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
 	if err != nil {
 		return false
 	}
-	if len(comm) >= 15 {
-		return strings.HasPrefix(name, comm)
+	commStr := strings.TrimSpace(string(comm))
+	if len(commStr) >= 15 {
+		return strings.HasPrefix(name, commStr)
 	}
-	return comm == name
+	return commStr == name
 }
 
 // coreBinaryMatches 判断文件名是否是可用的核心程序：
