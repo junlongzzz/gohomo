@@ -14,9 +14,6 @@ jobs:
   build:
     runs-on: ubuntu-latest
 
-    outputs:
-      COMMIT_TAG: ${{ steps.commit-info.outputs.COMMIT_TAG }}
-
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -30,36 +27,16 @@ jobs:
       - name: Set up Task
         uses: go-task/setup-task@v2
 
-      - name: Get commit info
-        id: commit-info
-        run: |
-          COMMIT_TAG=$(git describe --tags --abbrev=0)
-          echo "COMMIT_TAG=$COMMIT_TAG" >> $GITHUB_ENV
-          echo "COMMIT_TAG=$COMMIT_TAG" >> $GITHUB_OUTPUT
-
-      - name: Build all targets
-        run: task build
-
-      - name: Package Linux scripts
-        run: |
-          for arch in amd64 arm64; do
-            cp scripts/install-linux.sh "out/linux-$arch/install-linux.sh"
-            cp scripts/uninstall-linux.sh "out/linux-$arch/uninstall-linux.sh"
-            cp static/icon.png "out/linux-$arch/icon.png"
-            chmod +x "out/linux-$arch/install-linux.sh" "out/linux-$arch/uninstall-linux.sh"
-          done
-
-      - name: Create archives
-        run: |
-          for target in windows-amd64 windows-arm64 linux-amd64 linux-arm64; do
-            (cd "out/$target" && zip -r "../gohomo-$target-$COMMIT_TAG.zip" .)
-          done
+      - name: Build and package
+        run: task package
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
         with:
           name: gohomo-all
-          path: out/*.zip
+          path: |
+            out/*.zip
+            out/version.txt
 
   release:
     runs-on: ubuntu-latest
@@ -73,9 +50,6 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: bin
-
-      - name: Generate version.txt
-        run: echo -n "${{ needs.build.outputs.COMMIT_TAG }}" > bin/version.txt
 
       - name: Generate checksums
         run: |
